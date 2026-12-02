@@ -5,10 +5,10 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: ft-hf
-- Model: Qwen/Qwen3.5-4B
-- Category (optimization tracks): none (post-training)
-- Reference row (optimization tracks): none (post-training)
+- Track: opt-meta
+- Model: meta-models/Muse-Glimmer-30B
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): muse-glimmer-30b-sft-lora-1gpu
 - Best-use tracks: modal
 - Team lead: @ryanzhou147
 - Branch of the public fork that holds the final code: work
