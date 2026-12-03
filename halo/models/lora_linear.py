@@ -1,5 +1,6 @@
 """PEFT's LoRA ``Linear`` forward with the B projection, its scaling and the residual add in one ``addmm``
-(``HALO_LORA_ADDMM``): a copy and a GEMM epilogue over the output plane, where upstream runs a GEMM, a scale and an add."""
+(``HALO_LORA_ADDMM``): a copy and a GEMM epilogue over the output plane, where upstream runs a GEMM, a scale and
+an add."""
 
 from __future__ import annotations
 
