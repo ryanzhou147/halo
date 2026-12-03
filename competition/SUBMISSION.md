@@ -5,13 +5,13 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: opt-meta
-- Model: meta-models/Muse-Glimmer-30B
+- Track: opt-hf
+- Model: Qwen/Qwen3-4B-Instruct-2507
 - Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): muse-glimmer-30b-sft-lora-1gpu
-- Best-use tracks: modal
+- Reference row (optimization tracks): qwen3-4b-sft-lora-1gpu
+- Best-use tracks: none
 - Team lead: @ryanzhou147
-- Branch of the public fork that holds the final code: work
+- Branch of the public fork that holds the final code: work-hf
 
 ## What changed and why
 
