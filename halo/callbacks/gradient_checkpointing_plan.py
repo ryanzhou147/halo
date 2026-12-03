@@ -1,9 +1,9 @@
-"""``gradient_checkpointing_plan: auto``: measure one fully checkpointed step, agree a lighter policy across the world,
-apply it from the next step, and record it in ``output_dir``, whose unfinished plan floors the next run's."""
+"""``gradient_checkpointing_plan: auto``: measure one fully checkpointed step, agree a lighter policy across the world
+(fewer checkpointed layers, then matmul outputs the rest keep), apply it from the next step, and record it in
+``output_dir``, whose unfinished plan floors the next run's."""
 
 from __future__ import annotations
 
-import functools
 import json
 import logging
 import os
@@ -18,6 +18,7 @@ from transformers import TrainerCallback
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
@@ -27,7 +28,9 @@ from halo.models.gradient_checkpointing_plan import (
     PlanContext,
     StepMemory,
     apply_checkpointing_policy,
+    apply_selective_recompute,
     candidate_policies,
+    checkpointed_layer_count,
     fingerprint_mismatches,
     plan_budget_bytes,
     plan_layers,
@@ -35,8 +38,10 @@ from halo.models.gradient_checkpointing_plan import (
     refusal_reasons,
     reject_unplannable_run,
     resolve_policy,
+    resolve_selective_recompute,
 )
 from halo.models.introspection.loops import is_looped
+from halo.models.selective_recompute import MatmulCost, RecomputeMeter, wrap_checkpoint_functions
 from halo.runtime.consensus import (
     DeferredRankFailure,
     barrier_on_exit,
@@ -97,9 +102,7 @@ class StepMemoryProbe:
         self._recompute: list[int] = []
         self._layer_input = 0
         self._in_backward_recompute = False
-        self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in plan_layers(model)}
-        for layer, checkpoint in self._checkpoint_funcs.items():
-            layer._gradient_checkpointing_func = self._measuring(checkpoint)
+        self._restore_checkpoints = wrap_checkpoint_functions(plan_layers(model), self._measure)
         self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
         self._early_stop.__enter__()
         reader.reset_peak()
@@ -111,8 +114,7 @@ class StepMemoryProbe:
     def close(self) -> StepMemory | None:
         """Restore the checkpoint functions; the step's reading, or None when no layer recomputed (nothing
         checkpointed)."""
-        for layer, checkpoint in self._checkpoint_funcs.items():
-            layer._gradient_checkpointing_func = checkpoint
+        self._restore_checkpoints()
         self._early_stop.__exit__(None, None, None)
         if not self._recompute:
             return None
@@ -126,15 +128,6 @@ class StepMemoryProbe:
             reserved_peak=self._reader.reserved_peak(),
             non_torch_bytes=self._reader.non_torch(),
         )
-
-    def _measuring(self, checkpoint: Callable) -> Callable:
-        """``functools.wraps`` keeps the scoped marker and the ``__wrapped__`` chain to the installed ``partial``."""
-
-        @functools.wraps(checkpoint)
-        def measuring(function: Callable, *args, **kwargs):
-            return checkpoint(functools.partial(self._measure, function), *args, **kwargs)
-
-        return measuring
 
     def _measure(self, function: Callable, *args, **kwargs):
         if not in_backward_pass():
@@ -169,6 +162,29 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
     )
     reserved = -(-peak * world_ratio // RESERVED_RATIO_SCALE)
     return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch)
+
+
+def matmul_costs_across_ranks(local: tuple[MatmulCost, ...]) -> tuple[MatmulCost, ...]:
+    """COLLECTIVE: raise on every rank when the ranks measured different matmul classes; each class's seconds and bytes
+    take the world MAX, so the slowest rank prices the time saved and the largest the memory, but a class any rank
+    priced at no time (none of its calls recomputed, or its output written unseen) stays at no time everywhere."""
+    reject_divergent_settings(
+        {"matmul_classes": [list(cost.key) for cost in local]},
+        "The checkpointing plan's measured matmul classes",
+        f"{PLAN_OFF_REMEDY}, or set HALO_SELECTIVE_RECOMPUTE=0.",
+    )
+    if not local:
+        return ()
+    n = len(local)
+    reduced = rank_max(
+        [round(cost.seconds * 1e9) for cost in local]
+        + [cost.nbytes for cost in local]
+        + [int(cost.seconds == 0) for cost in local]
+    )
+    return tuple(
+        MatmulCost(cost.key, 0.0 if vetoed else ns / 1e9, size)
+        for cost, ns, size, vetoed in zip(local, reduced[:n], reduced[n : 2 * n], reduced[2 * n :], strict=True)
+    )
 
 
 def agree_plan(plan: GradientCheckpointingPlan) -> None:
@@ -218,7 +234,8 @@ def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int)
         if world_floor:
             logger.warning(
                 f"A run that left {path} ended before it finished training on its checkpointing plan (an OOM, a "
-                f"crash or a preemption), so this run checkpoints at least one step more: every_n_layers="
+                f"crash or a preemption), so this run checkpoints at least one step more and keeps no matmul "
+                f"outputs: every_n_layers="
                 f"{candidate_policies(num_layers)[world_floor]} or tighter (0 = off, 1 = every layer). Delete the "
                 f"file on every node to plan without that floor."
             )
@@ -252,6 +269,7 @@ def build_plan_context(
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
         looped_layers=is_looped(model.config),
+        selective_recompute=env_flag("HALO_SELECTIVE_RECOMPUTE", True) and parallelism_config.tp_size == 1,
     )
 
 
@@ -285,9 +303,11 @@ def build_plan_fingerprint(
 
 class GradientCheckpointingPlanCallback(TrainerCallback):
     """Measure this process's step :data:`MEASURE_STEP` fully checkpointed and checkpoint only what the budget needs
-    from the next step on, never below ``floor_index``. The record is written unfinished and train end marks it
-    finished, so the next run knows whether this one survived its plan. Not ``required`` (``when_plannable``), a
-    measured step in which no layer recomputed keeps full checkpointing on every rank instead of raising."""
+    from the next step on, never below ``floor_index``; with ``selective_recompute``, price the next step's recompute
+    matmuls and spend the budget left on outputs the checkpointed layers keep. The record is written unfinished and
+    train end marks it finished, so the next run knows whether this one survived its plan. Not ``required``
+    (``when_plannable``), a measured step in which no layer recomputed keeps full checkpointing on every rank
+    instead of raising."""
 
     def __init__(
         self,
@@ -304,19 +324,27 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         self.floor_index = floor_index
         self.reader = reader
         self.plan: GradientCheckpointingPlan | None = None
+        # A floored restart drops kept outputs with the step it tightens, as its last plan may have run out of memory.
+        self._selective = context.selective_recompute and floor_index == 0
         self._steps_begun = 0
         self._probe: StepMemoryProbe | None = None
+        self._meter: RecomputeMeter | None = None
+        self._spare_bytes = 0
 
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
         if self.plan is None and self._steps_begun == MEASURE_STEP:
             self._probe = StepMemoryProbe(model, self.reader)
+        elif self._selective and self.plan is not None and self._steps_begun == MEASURE_STEP + 1:
+            self._meter = self._matmul_meter(args, model)
 
     def on_pre_optimizer_step(self, args, state, control, **kwargs):
         if self._probe is not None:
             self._probe.mark_backward_end()
 
     def on_step_end(self, args, state, control, model=None, **kwargs):
+        if self._meter is not None:
+            self._keep_matmul_outputs(args, state, model)
         if self._probe is None:
             return
         reading, self._probe = self._probe.close(), None
@@ -335,6 +363,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
         every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
+        self._spare_bytes = budget - predicted
         self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
         agree_plan(self.plan)
         apply_checkpointing_policy(model, every_n)
@@ -356,6 +385,68 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
     def on_train_end(self, args, state, control, **kwargs):
         if self.plan is not None:
             save_gradient_checkpointing_plan(args.output_dir, replace(self.plan, finished=True))
+
+    def _matmul_meter(self, args, model) -> RecomputeMeter | None:
+        """Step 3's meter of the checkpointed layers' matmuls, or None with the reason at INFO on rank 0. Every input
+        is the same on every rank, so every rank meters or none does."""
+        checkpointed = [layer for layer in plan_layers(model) if layer.gradient_checkpointing]
+        # Selective contexts need a non-reentrant checkpoint, which the trainer replaces with a reentrant one under EP,
+        # CP and routed experts after this callback is built, so the kwargs it enabled checkpointing with decide; with
+        # none, transformers enables a non-reentrant one.
+        gc_kwargs = args.gradient_checkpointing_kwargs
+        if not checkpointed:
+            reason = "the plan checkpoints no layer"
+        elif self._spare_bytes <= 0:
+            reason = "the plan leaves no memory under the budget"
+        elif not (gc_kwargs is None or gc_kwargs.get("use_reentrant") is False):
+            reason = (
+                "the checkpoint is reentrant (as configured, or forced by EP, CP and routed experts), which takes no "
+                "selective context"
+            )
+        else:
+            # Early stop is back on, so the meter prices only the matmuls a recompute runs.
+            return RecomputeMeter(checkpointed)
+        if is_global_main_process():
+            logger.info(f"HALO_SELECTIVE_RECOMPUTE keeps no matmul outputs: {reason}.")
+        return None
+
+    def _keep_matmul_outputs(self, args, state, model) -> None:
+        """COLLECTIVE: the outputs the checkpointed layers keep from the next step on, within the budget the plan
+        left, and the record that names them."""
+        costs, self._meter = self._meter.close(), None
+        # shortcut: kept outputs fill only what the every_n_layers choice leaves; a joint choice beats it where keeping
+        # outputs saves more time per byte than an unchecked layer does, so upgrade when a row's reading shows that.
+        world_costs = matmul_costs_across_ranks(costs)
+        selective = resolve_selective_recompute(
+            world_costs,
+            checkpointed_layer_count(self.context.num_layers, self.plan.every_n_layers),
+            self._spare_bytes,
+        )
+        idle = [cost.key for cost in world_costs if cost.seconds == 0]
+        if selective is not None:
+            self.plan = replace(self.plan, selective_layers=selective.layers, selective_matmuls=selective.matmuls)
+            agree_plan(self.plan)
+            apply_selective_recompute(model, selective)
+            save_gradient_checkpointing_plan(args.output_dir, self.plan)
+        if is_global_main_process():
+            gib = 2**30
+            logger.info(
+                f"Checkpointing plan at step {state.global_step}: "
+                + (
+                    f"{selective.layers} checkpointed layers keep {len(selective.matmuls)} matmul classes' outputs "
+                    f"({selective.nbytes / gib:.2f} GiB for {selective.seconds * 1e3:.0f} ms less recompute per "
+                    "micro-step)"
+                    if selective is not None
+                    else "no matmul outputs kept"
+                )
+                + f" in the {self._spare_bytes / gib:.2f} GiB the budget leaves"
+                + (
+                    f"; never kept, as keeping them saves no recompute time (past a layer's last saved tensor, or "
+                    f"written in place where autograd does not see it): {idle}."
+                    if idle
+                    else "."
+                )
+            )
 
 
 def build_gradient_checkpointing_plan_callback(
@@ -397,6 +488,11 @@ def build_gradient_checkpointing_plan_callback(
             )
         return None
     reject_unplannable_run(context)
+    if parallelism_config.is_tp_mode and env_flag("HALO_SELECTIVE_RECOMPUTE", True) and is_global_main_process():
+        logger.info(
+            "HALO_SELECTIVE_RECOMPUTE keeps no matmul outputs: under TP a matmul's output is a DTensor the meter "
+            "would price at its global size."
+        )
     # The world MIN: one GPU model can report different totals (ECC mode, driver reservations).
     total_device_bytes = rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
     fingerprint = build_plan_fingerprint(
@@ -409,10 +505,12 @@ def build_gradient_checkpointing_plan_callback(
     context = replace(context, fingerprint=fingerprint)
     # shortcut: a world of mixed GPU models raises here under when_plannable too; decline instead when such
     # clusters run the default.
+    # The knob decides who joins step 3's reduction, so a rank that differs fails here and not in a hang there.
     reject_divergent_settings(
-        fingerprint,
+        {**fingerprint, "selective_recompute": context.selective_recompute},
         "The gradient-checkpointing plan's inputs",
-        "gradient_checkpointing_plan: auto plans one policy for every rank; set it to off on a mixed cluster.",
+        "gradient_checkpointing_plan: auto plans one policy for every rank; set it to off on a mixed cluster, and "
+        "HALO_SELECTIVE_RECOMPUTE alike on every rank.",
     )
     floor_index = restore_recompute_floor(training_config.output_dir, fingerprint, context.num_layers)
     return GradientCheckpointingPlanCallback(

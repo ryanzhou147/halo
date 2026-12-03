@@ -1,10 +1,12 @@
 """``gradient_checkpointing_plan: auto``: the three-phase prediction, policy switch, refusals, consensus and record.
 Exact live bytes come from a ``TorchDispatchMode`` ledger, the CPU stand-in for ``torch.cuda.memory_allocated``."""
 
+import copy
 import dataclasses
 import functools
 import gc
 import json
+import logging
 import os
 import sys
 import weakref
@@ -14,6 +16,7 @@ from unittest import mock
 import pytest
 import torch
 from datasets import Dataset, DatasetDict
+from torch.distributed.fsdp import fully_shard
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_map
 from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
@@ -29,6 +32,7 @@ from halo.callbacks.gradient_checkpointing_plan import (
     build_gradient_checkpointing_plan_callback,
     build_plan_context,
     build_plan_fingerprint,
+    matmul_costs_across_ranks,
     restore_recompute_floor,
     save_gradient_checkpointing_plan,
     step_memory_across_ranks,
@@ -43,8 +47,10 @@ from halo.models.gradient_checkpointing_plan import (
     DENSE_BUDGET_FRACTION,
     GradientCheckpointingPlan,
     PlanContext,
+    SelectiveRecompute,
     StepMemory,
     apply_checkpointing_policy,
+    apply_selective_recompute,
     candidate_policies,
     checkpointed_layer_count,
     plan_budget_bytes,
@@ -54,8 +60,10 @@ from halo.models.gradient_checkpointing_plan import (
     refusal_reasons,
     reject_unplannable_run,
     resolve_policy,
+    resolve_selective_recompute,
 )
 from halo.models.moe.router_aux_gradient import install_router_aux_gradient
+from halo.models.selective_recompute import MatmulCost, MatmulMeter, RecomputeMeter
 from tests.common.gloo import run_gloo_ranks
 from tests.common.repo import load_script_module
 from tests.common.tiny_models import (
@@ -91,6 +99,9 @@ ROSTER = {
     "vlm/qwen3_vl": TINY_QWEN3_VL_FAMILY,
 }
 MODEL_LEVEL_CHECKPOINTING = {"moe/bailing_moe", "moe/bailing_ring", "moe/bailing_ling3_mla"}
+# The tiny dense layer's matmul classes, (inner, output) widths, and the calls of each: q/o, k/v, gate/up, down.
+DENSE_MATMUL_CALLS = {(128, 128): 2, (128, 64): 2, (128, 256): 2, (256, 128): 1}
+DENSE_DOWN = (256, 128)
 
 
 class _LiveBytes(TorchDispatchMode):
@@ -328,6 +339,373 @@ def test_the_plan_counts_and_sets_the_text_decoder_layers_on_every_family(name):
         assert all(m.gradient_checkpointing for m in others)
 
 
+def _metered(model, accumulation: int = 1, early_stop: bool = True) -> tuple[MatmulCost, ...]:
+    meter = RecomputeMeter(plan_layers(model))
+    with torch.utils.checkpoint.set_checkpoint_early_stop(early_stop):
+        _train_step(model, _optimizer(model), _LiveBytes(), accumulation=accumulation)
+    return meter.close()
+
+
+@pytest.mark.parametrize("accumulation", [1, 2])
+def test_the_meter_prices_what_a_recompute_runs_and_what_a_forward_holds(accumulation):
+    costs = {cost.key: cost for cost in _metered(_enabled("dense"), accumulation)}
+    assert {key: cost.nbytes for key, cost in costs.items()} == {
+        key: calls * SEQ * key[1] * 4 for key, calls in DENSE_MATMUL_CALLS.items()
+    }
+    # down_proj's matmul follows the layer's last saved tensor, its own input, so no early-stopped recompute runs it.
+    assert {key for key, cost in costs.items() if cost.seconds > 0} == set(DENSE_MATMUL_CALLS) - {DENSE_DOWN}
+    assert all(cost.seconds > 0 for cost in _metered(_enabled("dense"), accumulation, early_stop=False))
+
+
+def test_resolve_selective_recompute_keeps_the_most_recompute_time_the_spare_bytes_hold():
+    best, second, poor = MatmulCost((2, 2), 3.0, 10), MatmulCost((1, 1), 1.0, 10), MatmulCost((3, 3), 0.5, 50)
+    costs = (second, poor, best, MatmulCost((4, 4), 1.0, 0), MatmulCost((5, 5), 0.0, 1))
+    # Ranked 0.3, 0.1 and 0.01 seconds per byte: on a small spare the shortest prefix saves the most.
+    assert resolve_selective_recompute(costs, 8, 40) == SelectiveRecompute(((2, 2),), 4, 40, 12.0)
+    assert resolve_selective_recompute(costs, 8, 200) == SelectiveRecompute(((1, 1), (2, 2)), 8, 160, 32.0)
+    # Only checkpointed layers keep outputs.
+    assert resolve_selective_recompute(costs, 2, 10**6) == SelectiveRecompute(((1, 1), (2, 2), (3, 3)), 2, 140, 9.0)
+    assert all(resolve_selective_recompute(costs, n, spare) is None for n, spare in ((0, 10**6), (8, 9), (8, -5)))
+    # A class no recompute runs saves nothing, so it is never kept.
+    assert resolve_selective_recompute((MatmulCost((5, 5), 0.0, 1),), 8, 10**6) is None
+
+
+def _backward_matmul_bytes(model) -> dict:
+    """Output bytes per matmul class the backward computes, the recompute's forward matmuls among them."""
+    model.zero_grad(set_to_none=True)
+    ids = torch.randint(0, VOCAB, (1, SEQ), generator=torch.Generator().manual_seed(1))
+    loss = model(input_ids=ids, labels=ids).loss
+    meter = MatmulMeter()
+    with meter:
+        loss.backward()
+    return {cost.key: cost.nbytes for cost in meter.costs(1)}
+
+
+def _innermost(checkpoint):
+    while (wrapped := getattr(checkpoint, "__wrapped__", None)) is not None:
+        checkpoint = wrapped
+    return checkpoint
+
+
+def _with_attention_dropout(model, p: float):
+    for module in model.modules():
+        if hasattr(module, "attention_dropout"):
+            module.attention_dropout = p
+    return model
+
+
+def test_kept_matmul_outputs_skip_their_recompute_and_numerics_do_not_move():
+    model = _enabled("dense")
+    costs = _metered(model)
+    full = _backward_matmul_bytes(model)
+    keep = SelectiveRecompute(tuple(cost.key for cost in costs if cost.seconds > 0), LAYERS // 2, 0, 0.0)
+    assert apply_selective_recompute(model, keep) == LAYERS // 2 == apply_selective_recompute(model, keep)
+    layers = plan_layers(model)
+    assert [hasattr(layer._gradient_checkpointing_func, "selective_inner") for layer in layers] == [
+        i >= LAYERS // 2 for i in range(LAYERS)
+    ]
+    assert all(getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) for layer in layers)
+    # The reentrant-input patch reads use_reentrant through the __wrapped__ chain to transformers' partial.
+    assert all(_innermost(layer._gradient_checkpointing_func).keywords["use_reentrant"] is False for layer in layers)
+    # The last half of the layers skip the kept classes' forward matmuls; the gradient matmuls all still run.
+    per_layer = {cost.key: cost.nbytes for cost in costs}
+    kept = _backward_matmul_bytes(model)
+    assert {key: full[key] - kept[key] for key in full if full[key] != kept[key]} == {
+        key: LAYERS // 2 * per_layer[key] for key in keep.matmuls
+    }
+    # Bitwise against full checkpointing with attention dropout live, so the recompute replays the RNG.
+    reference = _enabled("dense")
+    reference.load_state_dict(model.state_dict())
+    _with_attention_dropout(reference, 0.1)
+    _with_attention_dropout(model, 0.1)
+    torch.manual_seed(7)
+    loss_full, grads_full = _grads(reference)
+    torch.manual_seed(7)
+    loss, grads = _grads(model)
+    assert loss == loss_full and all(torch.equal(grads[n], grads_full[n]) for n in grads_full)
+    torch.manual_seed(8)
+    assert _grads(reference)[0] != loss_full
+    # None puts every layer back on full recompute.
+    assert apply_selective_recompute(model, None) == 0
+    assert not any(hasattr(layer._gradient_checkpointing_func, "selective_inner") for layer in layers)
+
+
+def _scale_in_place_unseen(module, args, out) -> None:
+    """Returns None, so the output stays the module's own: a hook's return value would replace it."""
+    out.data.mul_(1.5)
+
+
+def _write_gate_outputs_unseen(model) -> None:
+    """An in-place write autograd does not see, as Liger's RoPE makes into the q and k projections' outputs."""
+    for layer in plan_layers(model):
+        layer.mlp.gate_proj.register_forward_hook(_scale_in_place_unseen)
+
+
+def _nudge_one_gate_element_unseen(module, args, out) -> None:
+    """One element one ulp up: a write a float sum of the row could round away."""
+    flat = out.data.view(-1)
+    flat[7] = torch.nextafter(flat[7], torch.tensor(float("inf")))
+
+
+def test_a_one_ulp_write_is_seen_and_autocast_flags_no_clean_class():
+    model = _enabled("dense")
+    for layer in plan_layers(model):
+        layer.mlp.gate_proj.register_forward_hook(_nudge_one_gate_element_unseen)
+    assert {cost.key: cost.seconds for cost in _metered(model)}[(128, 256)] == 0
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        clean = _metered(_enabled("dense"))
+    assert all(cost.seconds > 0 for cost in clean if cost.key != DENSE_DOWN), clean
+
+
+def test_a_class_written_in_place_unseen_by_autograd_is_never_kept():
+    model = _enabled("dense")
+    _write_gate_outputs_unseen(model)
+    costs = {cost.key: cost for cost in _metered(model)}
+    gate_up = (128, 256)
+    assert costs[gate_up].seconds == 0 and costs[(128, 128)].seconds > 0
+    reference = _enabled("dense")
+    reference.load_state_dict(model.state_dict())
+    _write_gate_outputs_unseen(reference)
+    loss_full, grads_full = _grads(reference)
+    saving = tuple(key for key, cost in costs.items() if cost.seconds > 0)
+    apply_selective_recompute(model, SelectiveRecompute(saving, LAYERS, 0, 0.0))
+    loss, grads = _grads(model)
+    assert loss == loss_full and all(torch.equal(grads[n], grads_full[n]) for n in grads_full)
+    # Kept anyway, the recompute writes into the kept output a second time and the gradients move.
+    apply_selective_recompute(model, SelectiveRecompute((gate_up,), LAYERS, 0, 0.0))
+    _, grads_kept = _grads(model)
+    assert not all(torch.equal(grads_kept[n], grads_full[n]) for n in grads_full)
+
+
+DENSE_ROSTER = {**TINY_DENSE_FAMILIES, **TINY_SLIDING_DENSE_FAMILIES, **TINY_DENSE_ATTENTION_FAMILIES}
+
+
+def _family_grads(model, seed: int = 3):
+    model.zero_grad(set_to_none=True)
+    ids = torch.randint(
+        0, model.config.get_text_config().vocab_size, (1, 64), generator=torch.Generator().manual_seed(1)
+    )
+    torch.manual_seed(seed)
+    loss = model(input_ids=ids, labels=ids).loss
+    loss.backward()
+    return loss.item(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+
+@pytest.mark.parametrize("name", sorted(DENSE_ROSTER))
+def test_every_class_the_meter_prices_is_kept_bitwise_on_every_dense_family(name):
+    torch.manual_seed(0)
+    model = tiny_family_model(DENSE_ROSTER[name]).train()
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": False})
+    reference = copy.deepcopy(model)
+    meter = RecomputeMeter(plan_layers(model))
+    _family_grads(model, seed=5)
+    keep = tuple(cost.key for cost in meter.close() if cost.seconds > 0)
+    model.load_state_dict(reference.state_dict())
+    assert keep and apply_selective_recompute(model, SelectiveRecompute(keep, len(plan_layers(model)), 0, 0.0))
+    loss_full, grads_full = _family_grads(reference)
+    loss, grads = _family_grads(model)
+    assert loss == loss_full and grads.keys() == grads_full.keys()
+    assert all(torch.equal(grads[n], grads_full[n]) for n in grads_full)
+
+
+def _fsdp2_selective_worker(rank: int, out_dir: str, name: str):
+    """FSDP2 around each decoder layer, whose hooks run inside the meter and the kept-output contexts."""
+    torch.set_num_threads(1)
+    built = []
+    for _ in range(2):
+        torch.manual_seed(0)
+        model = tiny_family_model(DENSE_ROSTER[name]).train()
+        enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": False})
+        for layer in plan_layers(model):
+            fully_shard(layer)
+        built.append(fully_shard(model))
+    reference, model = built
+    meter = RecomputeMeter(plan_layers(model))
+    _family_grads(model, seed=5)
+    keep = tuple(cost.key for cost in meter.close() if cost.seconds > 0)
+    kept = apply_selective_recompute(model, SelectiveRecompute(keep, len(plan_layers(model)), 0, 0.0))
+    (loss_full, grads_full), (loss, grads) = _family_grads(reference), _family_grads(model)
+    bitwise = loss == loss_full and all(
+        torch.equal(grads[n].full_tensor(), grads_full[n].full_tensor()) for n in grads_full
+    )
+    with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as f:
+        json.dump({"kept": kept, "classes": len(keep), "bitwise": bitwise}, f)
+
+
+@pytest.mark.parametrize("name", ["llama", "muse_glimmer"])
+def test_kept_outputs_hold_bitwise_under_fsdp2_on_every_rank(tmp_path, name):
+    run_gloo_ranks(_fsdp2_selective_worker, 2, str(tmp_path), name)
+    results = [json.loads((tmp_path / f"rank{r}.json").read_text()) for r in range(2)]
+    assert all(r["kept"] > 0 and r["classes"] > 0 and r["bitwise"] for r in results), results
+
+
+def _budget_between(kind: str, every_n_layers: int) -> tuple[int, int]:
+    """A device size whose budget lies between the predictions of ``every_n_layers`` and ``every_n_layers + 1``, so the
+    plan keeps ``every_n_layers`` (1 or 2, whose next lighter policy that is) with spare under the budget, and that
+    budget."""
+    reading = _measured(kind, _LiveBytes())[2]
+    target = (predict_peak(reading, LAYERS, every_n_layers) + predict_peak(reading, LAYERS, every_n_layers + 1)) // 2
+    total_device_bytes = int(target / DENSE_BUDGET_FRACTION)
+    return total_device_bytes, plan_budget_bytes(reading, total_device_bytes, 1)
+
+
+def test_the_callback_keeps_matmul_outputs_in_the_memory_full_checkpointing_leaves(tmp_path):
+    total_device_bytes, budget = _budget_between("dense", 1)
+    moe_total_device_bytes, _ = _budget_between("moe", 1)
+    selective = dataclasses.replace(_CLEAN, selective_recompute=True)
+    runs = {}
+    for name, kind, context, floor_index, total in (
+        ("kept", "dense", selective, 0, total_device_bytes),
+        # No kwargs: transformers enables a non-reentrant checkpoint.
+        ("unset", "dense", selective, 0, total_device_bytes),
+        ("off", "dense", _CLEAN, 0, total_device_bytes),
+        ("floored", "dense", selective, 1, total_device_bytes),
+        # The trainer enabled reentrant checkpointing, which takes no selective context.
+        ("reentrant", "moe", selective, 0, moe_total_device_bytes),
+    ):
+        tracker = _LiveBytes()
+        callback = GradientCheckpointingPlanCallback(
+            context, total_device_bytes=total, floor_index=floor_index, reader=_reader(tracker)
+        )
+        trace, _ = _drive(callback, kind, tracker, str(tmp_path / name), 5, kwargs_unset=name == "unset")
+        runs[name] = (callback.plan, [peak for peak, _every_n in trace])
+    # Kept outputs follow measured matmul time, so two launches may cut the ranking at different classes.
+    assert runs["unset"][0].selective_layers > 0
+    plan, peaks = runs["kept"]
+    assert plan.every_n_layers == 1 and 0 < plan.selective_layers <= LAYERS and plan.selective_matmuls
+    record = json.loads((tmp_path / "kept" / RUN_PLAN_FILE).read_text())
+    assert record["selective_layers"] == plan.selective_layers
+    assert [tuple(key) for key in record["selective_matmuls"]] == list(plan.selective_matmuls)
+    assert DENSE_DOWN not in plan.selective_matmuls
+    # Step 2 measures the plan; step 3 prices the recompute, fully checkpointed but holding each layer's matmul outputs
+    # to its forward's end; steps 4-5 keep outputs: more memory, within the budget.
+    assert peaks[1] <= peaks[2] <= budget and peaks[1] < peaks[3] == peaks[4] <= budget
+    # Without the context's consent, on a floored restart or under a reentrant checkpoint, nothing is kept.
+    for name in ("off", "floored", "reentrant"):
+        other_plan, other_peaks = runs[name]
+        assert other_plan.every_n_layers == 1 and other_plan.selective_layers == 0, name
+        # MoE routing moves its peak with each step's rows; the dense steps repeat to the byte.
+        assert name == "reentrant" or other_peaks[3] == other_peaks[1], name
+
+
+def test_a_relaxed_plan_keeps_outputs_in_its_checkpointed_layers_within_the_budget(tmp_path, monkeypatch):
+    total_device_bytes, budget = _budget_between("dense", 2)
+    seen = {}
+
+    def resolve(costs, checkpointed, spare_bytes):
+        seen["checkpointed"] = checkpointed
+        return resolve_selective_recompute(costs, checkpointed, spare_bytes)
+
+    def apply(model, selective):
+        apply_selective_recompute(model, selective)
+        seen["kept_in"] = [
+            index
+            for index, layer in enumerate(plan_layers(model))
+            if hasattr(layer._gradient_checkpointing_func, "selective_inner")
+        ]
+
+    monkeypatch.setattr(plan_callback, "resolve_selective_recompute", resolve)
+    monkeypatch.setattr(plan_callback, "apply_selective_recompute", apply)
+    runs = {}
+    for name, context in (("kept", dataclasses.replace(_CLEAN, selective_recompute=True)), ("off", _CLEAN)):
+        tracker = _LiveBytes()
+        callback = GradientCheckpointingPlanCallback(
+            context, total_device_bytes=total_device_bytes, reader=_reader(tracker)
+        )
+        trace, _ = _drive(callback, "dense", tracker, str(tmp_path / name), 5)
+        runs[name] = (callback.plan, [peak for peak, _every_n in trace])
+    plan, peaks = runs["kept"]
+    # Every 2nd of 8 layers is checkpointed, and the last of those keep outputs, in what the every-2 prediction leaves.
+    checkpointed = list(range(0, LAYERS, 2))
+    assert plan.every_n_layers == 2 and seen["checkpointed"] == len(checkpointed) and plan.selective_layers > 0
+    assert seen["kept_in"] == checkpointed[-plan.selective_layers :]
+    assert runs["off"][0].every_n_layers == 2 and runs["off"][1][3] < peaks[3] == peaks[4] <= budget
+
+
+@pytest.mark.parametrize(
+    ("every_n_layers", "spare_bytes", "gc_kwargs", "reason"),
+    [
+        (CHECKPOINTING_OFF, 1, None, "the plan checkpoints no layer"),
+        (1, 0, None, "the plan leaves no memory under the budget"),
+        (1, 1, {"use_reentrant": True}, "the checkpoint is reentrant"),
+    ],
+    ids=["nothing_checkpointed", "no_memory", "reentrant"],
+)
+def test_step_3_names_why_it_meters_nothing(caplog, every_n_layers, spare_bytes, gc_kwargs, reason):
+    model = _enabled("dense")
+    apply_checkpointing_policy(model, every_n_layers)
+    callback = GradientCheckpointingPlanCallback(
+        dataclasses.replace(_CLEAN, selective_recompute=True), total_device_bytes=2**34
+    )
+    callback._spare_bytes = spare_bytes
+    with caplog.at_level(logging.INFO, logger=plan_callback.logger.name):
+        assert callback._matmul_meter(SimpleNamespace(gradient_checkpointing_kwargs=gc_kwargs), model) is None
+    assert f"HALO_SELECTIVE_RECOMPUTE keeps no matmul outputs: {reason}" in caplog.text
+
+
+def test_a_plan_with_no_memory_left_meters_nothing(tmp_path, monkeypatch):
+    reading = _measured("dense", _LiveBytes())[2]
+    # Under full checkpointing's prediction: the plan checkpoints every layer and leaves no memory to keep outputs in.
+    total_device_bytes = int(0.9 * predict_peak(reading, LAYERS, 1) / DENSE_BUDGET_FRACTION)
+
+    def refuse(layers):
+        raise AssertionError("step 3 metered with no memory left")
+
+    monkeypatch.setattr(plan_callback, "RecomputeMeter", refuse)
+    tracker = _LiveBytes()
+    callback = GradientCheckpointingPlanCallback(
+        dataclasses.replace(_CLEAN, selective_recompute=True),
+        total_device_bytes=total_device_bytes,
+        reader=_reader(tracker),
+    )
+    _drive(callback, "dense", tracker, str(tmp_path), 4)
+    assert callback.plan.every_n_layers == 1 and callback.plan.selective_layers == 0
+
+
+def test_selective_recompute_needs_one_tp_rank_and_the_knob(tmp_path, monkeypatch):
+    model = _enabled("dense")
+    sft = functools.partial(
+        SFTConfig, output_dir=str(tmp_path), bf16=False, use_cpu=True, gradient_checkpointing=True, packing=True
+    )
+    build = functools.partial(
+        build_plan_context,
+        model=model,
+        parallelism_config=ParallelismConfig(),
+        trainer_cls=_PlainTrainer,
+        packed_rows=True,
+        multimodal_rows=False,
+    )
+    assert build(sft()).selective_recompute
+    tp = ParallelismConfig(tp_size=2, world_size=2, gpus_per_node=2)
+    assert not build(sft(), parallelism_config=tp).selective_recompute
+    monkeypatch.setenv("HALO_SELECTIVE_RECOMPUTE", "0")
+    assert not build(sft()).selective_recompute
+
+
+def _matmul_costs_worker(rank: int, out_dir: str):
+    local = (
+        MatmulCost((8, 16), 0.001 * (1 + rank), 100 * (2 - rank)),
+        MatmulCost((16, 8), 0.5 - 0.1 * rank, 7 + rank),
+        # Rank 0 saw this class written unseen (or never recomputed): its no-time verdict holds on every rank.
+        MatmulCost((32, 8), 0.004 * rank, 9),
+    )
+    agreed = matmul_costs_across_ranks(local)
+    try:
+        matmul_costs_across_ranks((MatmulCost((8, 16 + rank), 1.0, 1),))
+        raised = ""
+    except ValueError as error:
+        raised = str(error)
+    with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as f:
+        json.dump({"agreed": [[list(c.key), c.seconds, c.nbytes] for c in agreed], "raised": raised}, f)
+
+
+def test_matmul_costs_take_the_world_max_and_different_classes_raise_on_every_rank(tmp_path):
+    run_gloo_ranks(_matmul_costs_worker, 2, str(tmp_path))
+    results = [json.loads((tmp_path / f"rank{r}.json").read_text()) for r in range(2)]
+    assert all(r["agreed"] == [[[8, 16], 0.002, 200], [[16, 8], 0.5, 8], [[32, 8], 0.0, 9]] for r in results), results
+    assert all("matmul classes" in r["raised"] for r in results), results
+
+
 def _memory(**fields) -> StepMemory:
     base = {
         "peak": 100,
@@ -493,8 +871,9 @@ def test_an_unfinished_plan_floors_the_next_launch_one_step_tighter_and_a_finish
 
 
 class _Args:
-    def __init__(self, output_dir):
+    def __init__(self, output_dir, use_reentrant: bool | None = False):
         self.output_dir = output_dir
+        self.gradient_checkpointing_kwargs = None if use_reentrant is None else {"use_reentrant": use_reentrant}
 
 
 class _State:
@@ -502,14 +881,26 @@ class _State:
         self.global_step = global_step
 
 
-def _drive(callback, kind: str, tracker, output_dir: str, steps: int, *, state=None, batch=1, seq=SEQ, finish=True):
+def _drive(
+    callback,
+    kind: str,
+    tracker,
+    output_dir: str,
+    steps: int,
+    *,
+    state=None,
+    batch=1,
+    seq=SEQ,
+    finish=True,
+    kwargs_unset=False,
+):
     """One launch through the callback's hooks in the Trainer's order, with train end only when the run ``finish``es.
     The model dies with the call because the ledger counts the weights a forward views, and an earlier launch's would
     sit under this one's peaks."""
     gc.collect()
     model = _enabled(kind)
     optimizer = _optimizer(model)
-    args, state = _Args(output_dir), state or _State()
+    args, state = _Args(output_dir, use_reentrant=None if kwargs_unset else kind != "dense"), state or _State()
     callback.on_train_begin(args, state, None, model=model)
     trace = []
     for _ in range(steps):
@@ -792,7 +1183,9 @@ def _builder_worker(rank: int, out_dir: str, case: str, required: bool = True):
         required=required,
     )
     outcome = {}
+    knob = {"HALO_SELECTIVE_RECOMPUTE": "0"} if case == "mixed_knob" and rank == 1 else {}
     with (
+        mock.patch.dict(os.environ, knob),
         mock.patch.object(torch.cuda, "is_available", return_value=True),
         mock.patch.object(torch.cuda, "current_device", return_value=0),
         mock.patch.object(torch.cuda, "get_device_properties", return_value=SimpleNamespace(total_memory=total)),
@@ -826,7 +1219,7 @@ def _builder_worker(rank: int, out_dir: str, case: str, required: bool = True):
         json.dump(outcome, f)
 
 
-@pytest.mark.parametrize("case", ["agreed", "mixed_memory", "mixed_model", "unpacked"])
+@pytest.mark.parametrize("case", ["agreed", "mixed_memory", "mixed_model", "mixed_knob", "unpacked"])
 def test_the_builder_agrees_one_plan_input_across_ranks_and_floors_on_an_unfinished_record(tmp_path, case):
     run_gloo_ranks(_builder_worker, 2, str(tmp_path), case)
     results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
@@ -838,9 +1231,10 @@ def test_the_builder_agrees_one_plan_input_across_ranks_and_floors_on_an_unfinis
             assert outcome["total_device_bytes"] == [smallest, smallest]
             assert outcome["after_unfinished"] == candidate_policies(LAYERS).index(3)
             assert outcome["after_finished"] == 0
-    elif case == "mixed_model":
+    elif case in ("mixed_model", "mixed_knob"):
         # Every rank raises, naming the field, instead of resolving a plan for a cluster it does not describe.
-        assert all("plan's inputs differs across ranks" in r["error"] and "gpu_model" in r["error"] for r in results)
+        field = "gpu_model" if case == "mixed_model" else "selective_recompute"
+        assert all("plan's inputs differs across ranks" in r["error"] and field in r["error"] for r in results)
     else:
         assert all("refused for this run" in r["error"] and "not packed" in r["error"] for r in results)
 

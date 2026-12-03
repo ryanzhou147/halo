@@ -1,5 +1,6 @@
-"""The gradient-checkpointing plan: which text decoder layers a run checkpoints, chosen from one fully checkpointed
-step. Policies replay the same forward, so losses and gradients match full checkpointing on deterministic kernels."""
+"""The gradient-checkpointing plan: which text decoder layers a run checkpoints, and which matmul outputs the
+checkpointed ones keep, chosen from one fully checkpointed step. Policies replay the same forward, so losses and
+gradients match full checkpointing on deterministic kernels."""
 
 from __future__ import annotations
 
@@ -11,6 +12,12 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.selective_recompute import (
+    MatmulCost,
+    MatmulKey,
+    build_selective_context_fn,
+    install_selective_checkpoint,
+)
 
 RUN_PLAN_VERSION = 1
 CHECKPOINTING_OFF = 0
@@ -54,6 +61,7 @@ class PlanContext:
     multimodal_rows: bool
     ep_group_size: int
     looped_layers: bool
+    selective_recompute: bool = False
     fingerprint: dict[str, Any] = field(default_factory=dict)
 
 
@@ -61,8 +69,21 @@ class PlanContext:
 class GradientCheckpointingPlan:
     every_n_layers: int
     fingerprint: dict[str, Any]
+    selective_layers: int = 0
+    selective_matmuls: tuple[MatmulKey, ...] = ()
     finished: bool = False
     version: int = RUN_PLAN_VERSION
+
+
+@dataclass(frozen=True)
+class SelectiveRecompute:
+    """``layers`` checkpointed layers keep the outputs of the ``matmuls`` classes: ``nbytes`` more held through the
+    forward, ``seconds`` less recompute per step."""
+
+    matmuls: tuple[MatmulKey, ...]
+    layers: int
+    nbytes: int
+    seconds: float
 
 
 def refusal_reasons(ctx: PlanContext) -> list[str]:
@@ -165,6 +186,25 @@ def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_i
     raise AssertionError("unreachable: full checkpointing is always a candidate")
 
 
+def resolve_selective_recompute(
+    costs: tuple[MatmulCost, ...], checkpointed: int, spare_bytes: int
+) -> SelectiveRecompute | None:
+    """The classes ranked by recompute seconds per byte, cut at the prefix and checkpointed-layer count that save the
+    most seconds within ``spare_bytes``; None when no class that saves time fits one layer."""
+    ranked = sorted(
+        (cost for cost in costs if cost.nbytes > 0 and cost.seconds > 0),
+        key=lambda c: c.seconds / c.nbytes,
+        reverse=True,
+    )
+    best, keys, nbytes, seconds = None, [], 0, 0.0
+    for cost in ranked:
+        keys, nbytes, seconds = [*keys, cost.key], nbytes + cost.nbytes, seconds + cost.seconds
+        layers = min(checkpointed, max(spare_bytes, 0) // nbytes)
+        if layers and (best is None or layers * seconds > best.seconds):
+            best = SelectiveRecompute(tuple(sorted(keys)), layers, layers * nbytes, layers * seconds)
+    return best
+
+
 def fingerprint_mismatches(saved: dict[str, Any], live: dict[str, Any]) -> list[str]:
     return [
         f"{key}: saved={saved.get(key, '<absent>')!r} live={live.get(key, '<absent>')!r}"
@@ -208,3 +248,14 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
     for index, layer in enumerate(layers):
         layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
     return sum(layer.gradient_checkpointing for layer in layers)
+
+
+def apply_selective_recompute(model: torch.nn.Module, selective: SelectiveRecompute | None) -> int:
+    """The last ``selective.layers`` checkpointed layers keep its matmul classes, the backward reaching them first;
+    every other layer recomputes in full. Run after :func:`apply_checkpointing_policy`. Returns the count kept."""
+    checkpointed = [layer for layer in plan_layers(model) if layer.gradient_checkpointing]
+    chosen = checkpointed[len(checkpointed) - selective.layers :] if selective is not None else []
+    context_fn = build_selective_context_fn(frozenset(selective.matmuls)) if selective is not None else None
+    for layer in plan_layers(model):
+        install_selective_checkpoint(layer, context_fn if layer in chosen else None)
+    return len(chosen)
