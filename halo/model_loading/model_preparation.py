@@ -49,6 +49,7 @@ from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
+from halo.models.lora_linear import patch_peft_lora_linear_forward
 from halo.models.moe.family_specs import find_moe_family_spec
 from halo.runtime.ranks import is_global_main_process
 
@@ -179,6 +180,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     calls, so a wide-head model keeps the SDPA pin under it."""
     # Else a padded batch on Hopper loses optimizer steps to NaN query gradients, under any label that reaches SDPA.
     ensure_cudnn_sdpa_off_on_affected_hopper()
+    # Else every LoRA projection writes its adapter's output plane three times (B, scaling, residual add).
+    patch_peft_lora_linear_forward()
     if attn_implementation == "sdpa" and has_head_dim_beyond_flash(model_config):
         patch_sdpa_for_wide_heads()
     # Else each forward's mask construction reads whether position_ids hold packed documents, for a mask flash ignores.
