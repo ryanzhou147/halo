@@ -24,9 +24,10 @@ _warned_fallbacks: set[str] = set()
 
 
 def _fallback_reason(layer: LoraLinear, kwargs: dict) -> str | None:
-    """None where the addmm serves the call: vanilla adapters in the base layer's dtype, with nothing upstream's other
-    branches handle. Inside a forward FSDP2 unshards the weights, TP refuses LoRA, and an FSDP v1 unit around the B
-    projection is left to upstream."""
+    """None where the addmm serves the call (vanilla adapters in the base layer's dtype, nothing upstream's other
+    branches handle), :data:`_EXPECTED_FALLBACK` for upstream's own branches, else the reason the forward logs.
+    Inside a forward FSDP2 unshards the weights, TP refuses LoRA, and an FSDP v1 unit around the B projection is left
+    to upstream."""
     if layer.disable_adapters or layer.merged or kwargs.get("adapter_names") is not None:
         return _EXPECTED_FALLBACK
     base_dtype = layer.get_base_layer().weight.dtype
@@ -69,7 +70,8 @@ def _addmm_forward(layer: LoraLinear, x: torch.Tensor, *args, **kwargs) -> torch
 
 def patch_peft_lora_linear_forward() -> None:
     """Idempotent: route ``peft``'s LoRA ``Linear.forward`` through :func:`_addmm_forward` where it serves the call,
-    read per call so the knob can be set after load, else through upstream's forward."""
+    read per call so the knob can be set after load, else through upstream's forward, logging once on rank 0 a reason
+    other than upstream's own branches."""
     upstream = LoraLinear.forward
     if getattr(upstream, "halo_lora_addmm", False):
         return
@@ -83,7 +85,9 @@ def patch_peft_lora_linear_forward() -> None:
             if reason is None:
                 return _addmm_forward(self, x, *args, **kwargs)
             if reason != _EXPECTED_FALLBACK and is_global_main_process():
-                warn_once(logger, _warned_fallbacks, reason, "HALO_LORA_ADDMM: %s runs PEFT's LoRA forward.", reason)
+                warn_once(
+                    logger, _warned_fallbacks, reason, "HALO_LORA_ADDMM falls back to PEFT's LoRA forward: %s.", reason
+                )
         return upstream(self, x, *args, **kwargs)
 
     forward.halo_lora_addmm = True

@@ -12,6 +12,12 @@ from halo.models import lora_linear
 from halo.models.lora_linear import patch_peft_lora_linear_forward
 
 KNOB = "HALO_LORA_ADDMM"
+LOGGED_REASONS = {
+    "lora_bias": "a LoRA bias",
+    "dora": "a DoraLinearVariant adapter",
+    "fp32_adapters_on_bf16": "torch.float32 adapters on a torch.bfloat16 base",
+    "wrapped_lora_b": "a B projection wrapped as Sequential",
+}
 UNSERVED = (
     "knob_off",
     "lora_bias",
@@ -106,11 +112,12 @@ def test_the_adapter_output_plane_takes_no_scale_or_add(patched, monkeypatch):
 
 
 @pytest.mark.parametrize("case", UNSERVED)
-def test_calls_the_addmm_does_not_serve_run_upstream(patched, monkeypatch, case):
+def test_calls_the_addmm_does_not_serve_run_upstream_and_say_why_once(patched, monkeypatch, caplog, case):
     def refuse(*args, **kwargs):
         raise AssertionError(f"{case}: the addmm path took a call it does not serve")
 
     monkeypatch.setattr(lora_linear, "_addmm_forward", refuse)
+    monkeypatch.setattr(lora_linear, "_warned_fallbacks", set())
     monkeypatch.setenv(KNOB, "0" if case == "knob_off" else "1")
     model = _model(lora_bias=case == "lora_bias", use_dora=case == "dora")
     x = torch.randn(2, 5, 32)
@@ -124,27 +131,20 @@ def test_calls_the_addmm_does_not_serve_run_upstream(patched, monkeypatch, case)
         model.base_model.model.up.base_layer.to(torch.bfloat16)
         model.base_model.model.down.base_layer.to(torch.bfloat16)
         x = x.to(torch.bfloat16)
-    if case == "disabled":
-        with model.disable_adapter():
-            model(x)
-    elif case == "adapter_names":
-        # PEFT takes mixed adapter batches in eval mode only.
-        model.eval()(x, adapter_names=["default", "default"])
-    else:
-        model(x)
-
-
-def test_an_unexpected_fallback_says_why_once_and_an_expected_one_stays_quiet(patched, monkeypatch, caplog):
-    monkeypatch.setattr(lora_linear, "_warned_fallbacks", set())
-    model = _model(lora_bias=True)
     with caplog.at_level("WARNING", logger=lora_linear.__name__):
         for _ in range(2):
-            model(torch.randn(2, 5, 32))
-        with model.disable_adapter():
-            model(torch.randn(2, 5, 32))
-    messages = [record.getMessage() for record in caplog.records if record.name == lora_linear.__name__]
-    # Once per reason, for both adapted layers and both steps; the disabled call is upstream's own branch.
-    assert messages == ["HALO_LORA_ADDMM: a LoRA bias runs PEFT's LoRA forward."]
+            if case == "disabled":
+                with model.disable_adapter():
+                    model(x)
+            elif case == "adapter_names":
+                # PEFT takes mixed adapter batches in eval mode only.
+                model.eval()(x, adapter_names=["default", "default"])
+            else:
+                model(x)
+    # With the knob off or in PEFT's own branches nothing is logged; any other reason once, for both layers and steps.
+    logged = [record.getMessage() for record in caplog.records if record.name == lora_linear.__name__]
+    reason = LOGGED_REASONS.get(case)
+    assert logged == ([f"HALO_LORA_ADDMM falls back to PEFT's LoRA forward: {reason}."] if reason else []), logged
 
 
 def test_the_patch_is_idempotent_and_keeps_upstream_reachable(patched):
