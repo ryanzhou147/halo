@@ -1277,7 +1277,7 @@ The figure stacks the 7.5 GiB of weights under what the forward pass saves, so i
 
 The rule that follows has two halves, and people tend to remember only the first. At equal batch, turning checkpointing off is faster whenever the batch still fits. But checkpointing also lets a larger batch fit, and the largest batch with checkpointing can beat the largest batch without it. Compare the two before you decide.
 
-> In Halo: gradient checkpointing is on by default. An opt-in plan callback, for packed supervised rows, measures the second step and applies the lightest checkpointing that fits. It ran 25.5% faster than full checkpointing on one packed dense run ([Callbacks → GradientCheckpointingPlanCallback](../training-methods/callbacks.md#gradientcheckpointingplancallback)).
+> In Halo: gradient checkpointing is on by default. A plan callback, on by default for supervised rows that all hold `max_length` tokens on one GPU or data parallel (packs and EP, CP or TP under `auto`), measures the second step and applies the lightest checkpointing that fits. It ran 25.5% faster than full checkpointing on one packed dense run ([Callbacks → GradientCheckpointingPlanCallback](../training-methods/callbacks.md#gradientcheckpointingplancallback)).
 
 PyTorch's `checkpoint` function, which implements gradient checkpointing, comes in two kinds. The **reentrant** kind runs the layer under `no_grad` in the forward pass, so nothing is recorded. In the backward pass it runs the layer again with gradients on and calls autograd from inside autograd, and the name comes from that. Its output carries a gradient only if one of its inputs does.
 

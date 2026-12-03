@@ -3,6 +3,8 @@
 
 import logging
 
+import pyarrow.compute as pc
+from datasets import Dataset
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -76,7 +78,7 @@ from halo.models.attention.tree import (
     resolve_tree_plan_options,
 )
 from halo.runtime.collectives import barrier
-from halo.runtime.consensus import agree_probe_across_ranks
+from halo.runtime.consensus import agree_probe_across_ranks, rank_min
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
@@ -175,6 +177,20 @@ def _packs_rows(sft_config, metadata) -> bool:
     """A pre-processed corpus as it was baked, since offline-packed rows still need the packing collator's per-document
     position_ids; a raw one as ``packing`` says."""
     return metadata.packed if metadata is not None else sft_config.packing
+
+
+def _rows_fill_max_length(dataset, max_length: int | None) -> bool:
+    """COLLECTIVE: whether every row of each rank's train table holds exactly ``max_length`` tokens, as a corpus cut to
+    one length does, so every micro-batch carries batch × max_length tokens as packed ones do. It reads the whole Arrow
+    table, so a selected or filtered dataset can decline where a dropped row was short, never accept wrongly."""
+    local = (
+        isinstance(dataset, Dataset)
+        and max_length is not None
+        and len(dataset) > 0
+        and "input_ids" in dataset.column_names
+        and bool(pc.all(pc.equal(pc.list_value_length(dataset.data.column("input_ids")), max_length)).as_py())
+    )
+    return bool(rank_min([int(local)])[0])
 
 
 def _flat_text_collator(
@@ -509,7 +525,14 @@ def main():
         model,
         context,
         generate_callback=generate_callback,
-        packed_rows=_packs_rows(sft_config, metadata),
+        # Packs can fill unevenly, so a measured step need not hold the run's fullest: only auto plans on them.
+        packed_rows=(args.gradient_checkpointing_plan == "auto" and _packs_rows(sft_config, metadata))
+        or (
+            args.gradient_checkpointing_plan != "off"
+            and sft_config.gradient_checkpointing
+            # A token window holds exactly max_length tokens.
+            and (token_run or _rows_fill_max_length(train_dataset, sft_config.max_length))
+        ),
         multimodal_rows=is_vlm,
     )
     if token_run:

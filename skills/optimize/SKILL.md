@@ -56,8 +56,8 @@ Mention these only to confirm, not as new advice:
 - **MoE/EP, fits without GC →** turn **gradient checkpointing off**, the largest single lever in the EP
   feature A/B, at a much larger activation footprint
   ([the A/B](../../agent-docs/optimization/throughput-benchmarks.md#where-the-ep-steps-time-goes)).
-  On packed SFT rows `gradient_checkpointing_plan: auto` measures whether it fits and checkpoints only the
-  layers the memory needs ([GradientCheckpointingPlanCallback](../../agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback)).
+  Under EP the default `gradient_checkpointing_plan: when_plannable` keeps full checkpointing: on SFT rows that are
+  packed or all `max_length` tokens, `auto` measures whether it fits and checkpoints only the layers the memory needs ([GradientCheckpointingPlanCallback](../../agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback)).
 - **MoE, small model fits in FSDP →** prefer **FSDP (ep1) over EP** (no all-to-all); use EP only when
   FSDP OOMs ([Maximizing achieved TFLOPS](../../agent-docs/optimization/throughput-benchmarks.md#maximizing-achieved-tflops)).
 - **Pure EP on 8 GPUs →** **ep2 (throughput) or ep8 (memory)**; ep4 there is rejected at config time

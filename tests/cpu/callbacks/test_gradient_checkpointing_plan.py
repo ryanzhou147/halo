@@ -667,7 +667,7 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     assert fingerprint["model_type"] == "qwen3_moe" and fingerprint["total_device_bytes"] == 2**30
     refused = {
         # packing: true over a corpus pre-processed unpacked trains padded rows of varying length.
-        "does not pack": build(sft(packing=True), packed_rows=False),
+        "not packed": build(sft(packing=True), packed_rows=False),
         "generation": build(sft(packing=True), trainer_cls=_RolloutTrainer),
         "explicit": build(sft(packing=True, gradient_checkpointing_kwargs={"every_n_layers": 2})),
         "offload": build(sft(packing=True, gradient_checkpointing_kwargs={"offload": True})),
@@ -774,7 +774,7 @@ def test_cuda_non_torch_bytes_are_the_device_bytes_the_allocator_does_not_reserv
         assert plan_callback.CUDA_MEMORY.non_torch() == 20 * gib
 
 
-def _builder_worker(rank: int, out_dir: str, case: str):
+def _builder_worker(rank: int, out_dir: str, case: str, required: bool = True):
     torch.set_num_threads(1)
     model = _enabled("dense")
     config = SFTConfig(output_dir=out_dir, bf16=False, use_cpu=True, gradient_checkpointing=True, max_length=SEQ)
@@ -789,6 +789,7 @@ def _builder_worker(rank: int, out_dir: str, case: str):
         _PlainTrainer,
         packed_rows=case != "unpacked",
         multimodal_rows=False,
+        required=required,
     )
     outcome = {}
     with (
@@ -802,18 +803,25 @@ def _builder_worker(rank: int, out_dir: str, case: str):
         except ValueError as error:
             outcome["error"] = str(error)
         else:
-            outcome["floor"] = fresh.floor_index
-            outcome["layers"] = fresh.context.num_layers
-            outcome["total_device_bytes"] = [fresh.total_device_bytes, fresh.context.fingerprint["total_device_bytes"]]
-            save_gradient_checkpointing_plan(
-                out_dir, GradientCheckpointingPlan(every_n_layers=4, fingerprint=fresh.context.fingerprint)
-            )
-            outcome["after_unfinished"] = build().floor_index
-            save_gradient_checkpointing_plan(
-                out_dir,
-                GradientCheckpointingPlan(every_n_layers=4, fingerprint=fresh.context.fingerprint, finished=True),
-            )
-            outcome["after_finished"] = build().floor_index
+            if fresh is None:
+                outcome["declined"] = True
+            else:
+                outcome["floor"] = fresh.floor_index
+                outcome["layers"] = fresh.context.num_layers
+                outcome["required"] = fresh.required
+                outcome["total_device_bytes"] = [
+                    fresh.total_device_bytes,
+                    fresh.context.fingerprint["total_device_bytes"],
+                ]
+                save_gradient_checkpointing_plan(
+                    out_dir, GradientCheckpointingPlan(every_n_layers=4, fingerprint=fresh.context.fingerprint)
+                )
+                outcome["after_unfinished"] = build().floor_index
+                save_gradient_checkpointing_plan(
+                    out_dir,
+                    GradientCheckpointingPlan(every_n_layers=4, fingerprint=fresh.context.fingerprint, finished=True),
+                )
+                outcome["after_finished"] = build().floor_index
     with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as f:
         json.dump(outcome, f)
 
@@ -834,7 +842,64 @@ def test_the_builder_agrees_one_plan_input_across_ranks_and_floors_on_an_unfinis
         # Every rank raises, naming the field, instead of resolving a plan for a cluster it does not describe.
         assert all("plan's inputs differs across ranks" in r["error"] and "gpu_model" in r["error"] for r in results)
     else:
-        assert all("refused for this run" in r["error"] and "does not pack" in r["error"] for r in results)
+        assert all("refused for this run" in r["error"] and "not packed" in r["error"] for r in results)
+
+
+@pytest.mark.parametrize("case", ["agreed", "unpacked"])
+def test_when_plannable_builds_where_auto_would_and_declines_a_refused_run_on_every_rank(tmp_path, case):
+    run_gloo_ranks(_builder_worker, 2, str(tmp_path), case, False)
+    results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
+    if case == "agreed":
+        # Not required: the builder plans exactly where auto would.
+        assert all(
+            outcome["floor"] == 0 and outcome["layers"] == LAYERS and not outcome["required"] for outcome in results
+        )
+    else:
+        assert results == [{"declined": True}, {"declined": True}]
+
+
+def test_when_plannable_keeps_full_checkpointing_when_no_layer_recomputed(tmp_path):
+    """A frozen trunk recomputes nothing: ``auto`` raises on all ranks, ``when_plannable`` keeps full checkpointing."""
+    args, state, control = SimpleNamespace(output_dir=str(tmp_path)), SimpleNamespace(global_step=2), None
+    for required in (True, False):
+        callback = GradientCheckpointingPlanCallback(_CLEAN, total_device_bytes=2**34, required=required)
+        callback._probe = SimpleNamespace(close=lambda: None)
+        if required:
+            with pytest.raises(RuntimeError, match="no checkpointed layer recomputed"):
+                callback.on_step_end(args, state, control, model=None)
+        else:
+            callback.on_step_end(args, state, control, model=None)
+            assert callback.plan is None
+
+
+def _decline_worker(rank: int, out_dir: str):
+    callback = GradientCheckpointingPlanCallback(_CLEAN, total_device_bytes=2**34, required=False)
+    callback._probe = SimpleNamespace(close=lambda: None if rank == 1 else object())
+    callback.on_step_end(SimpleNamespace(output_dir=out_dir), SimpleNamespace(global_step=2), None, model=None)
+    with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as f:
+        json.dump(callback.plan is None, f)
+
+
+def test_when_plannable_declines_on_every_rank_when_one_rank_recomputed_nothing(tmp_path):
+    """Rank 1 alone has no reading: both ranks keep full checkpointing, so neither enters the readings' reduce."""
+    run_gloo_ranks(_decline_worker, 2, str(tmp_path))
+    assert [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)] == [True, True]
+
+
+def _fill_worker(rank: int, out_dir: str, short_rank: int):
+    module = load_script_module("scripts/training/sft.py", f"halo_test_sft_fill_{rank}")
+    lengths = (SEQ, SEQ - 1) if rank == short_rank else (SEQ, SEQ)
+    filled = module._rows_fill_max_length(Dataset.from_dict({"input_ids": [[1] * n for n in lengths]}), SEQ)
+    with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as f:
+        json.dump(filled, f)
+
+
+@pytest.mark.parametrize("short_rank", [-1, 1])
+def test_rows_fill_max_length_agrees_across_ranks(tmp_path, short_rank):
+    """One rank's short row declines the plan on every rank, so no rank enters the builder's reduce alone."""
+    run_gloo_ranks(_fill_worker, 2, str(tmp_path), short_rank)
+    results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
+    assert results == [short_rank < 0] * 2
 
 
 def test_the_builder_needs_a_gpu(tmp_path):
@@ -848,6 +913,48 @@ def test_the_builder_needs_a_gpu(tmp_path):
             packed_rows=True,
             multimodal_rows=False,
         )
+
+
+def test_when_plannable_declines_a_refused_run_that_auto_raises_on(tmp_path):
+    config = SFTConfig(output_dir=str(tmp_path), bf16=False, use_cpu=True, gradient_checkpointing=True)
+    build = functools.partial(
+        build_gradient_checkpointing_plan_callback,
+        config,
+        _enabled("dense"),
+        ParallelismConfig(),
+        _PlainTrainer,
+        packed_rows=False,
+        multimodal_rows=False,
+    )
+    with mock.patch.object(torch.cuda, "is_available", return_value=True):
+        assert build(required=False) is None
+        with pytest.raises(ValueError, match="do not all hold max_length tokens"):
+            build(required=True)
+    with mock.patch.object(torch.cuda, "is_available", return_value=False):
+        assert build(required=False) is None
+
+
+@pytest.mark.parametrize("layout", [{"tp_size": 2}, {"cp_size": 2}, {"ep_size": 2}], ids=["tp", "cp", "ep"])
+def test_when_plannable_leaves_expert_tensor_and_context_parallel_runs_to_auto(tmp_path, layout):
+    config = SFTConfig(output_dir=str(tmp_path), bf16=False, use_cpu=True, gradient_checkpointing=True, packing=True)
+    build = functools.partial(
+        build_gradient_checkpointing_plan_callback,
+        config,
+        _enabled("dense"),
+        trainer_cls=_PlainTrainer,
+        packed_rows=True,
+        multimodal_rows=False,
+        required=False,
+    )
+    with (
+        mock.patch.object(torch.cuda, "is_available", return_value=True),
+        mock.patch.object(torch.cuda, "current_device", return_value=0),
+        mock.patch.object(torch.cuda, "get_device_properties", return_value=SimpleNamespace(total_memory=2**34)),
+        mock.patch.object(plan_callback, "detect_gpu_model", return_value="B300"),
+    ):
+        assert build(ParallelismConfig(**layout, world_size=2, gpus_per_node=2)) is None
+        # The same run on one rank's data-parallel layout plans.
+        assert build(ParallelismConfig()) is not None
 
 
 def test_the_script_hands_the_plan_the_rows_its_caller_names():
@@ -867,13 +974,18 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         assert configure_balancing_and_build_callbacks(
             args, "config", "model", context, packed_rows=True, multimodal_rows=True
         ) == ["plan"]
-        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True}
+        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True, "required": True}
         # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
         configure_balancing_and_build_callbacks(args, "config", "model", context)
-        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
+        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False, "required": True}
+        # when_plannable asks for a plan the builder may decline: a declined one adds no callback.
+        args.gradient_checkpointing_plan = "when_plannable"
+        build.return_value = None
+        assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
+        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False, "required": False}
         args.gradient_checkpointing_plan = "off"
         assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
-        assert build.call_count == 2
+        assert build.call_count == 3
 
 
 class _Stop(Exception):
@@ -883,13 +995,28 @@ class _Stop(Exception):
 _TURNS = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
 
 
-def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None = None, vlm: bool = False) -> dict:
-    """The rows ``sft.py:main()`` hands the callback builder; ``preprocessed_packed=None`` keeps the dataset raw."""
+def _sft_main_rows(
+    tmp_path,
+    yaml_body: str,
+    *,
+    preprocessed_packed: bool | None = None,
+    vlm: bool = False,
+    train_rows=None,
+    plan: str = "auto",
+    token_run: bool = False,
+) -> dict:
+    """The rows ``sft.py:main()`` hands the callback builder; ``preprocessed_packed=None`` keeps the dataset raw and
+    ``train_rows`` replaces the train split the data path returns; ``token_run`` reads token windows instead."""
     module = load_script_module("scripts/training/sft.py", "halo_test_sft_checkpointing_plan")
+    source = (
+        "token_sources:\n- {name: web, path: tokens}\ntrain_on_completions_only: false\n"
+        if token_run
+        else "dataset:\n- dummy/dataset\n"
+    )
     config_file = tmp_path / "config.yaml"
     config_file.write_text(
-        f"model_name_or_path: stub/model\ndataset:\n- dummy/dataset\noutput_dir: {tmp_path / 'out'}\n"
-        f"bf16: false\nuse_cpu: true\nmax_length: {SEQ}\ngradient_checkpointing_plan: auto\n{yaml_body}"
+        f"model_name_or_path: stub/model\n{source}output_dir: {tmp_path / 'out'}\n"
+        f"bf16: false\nuse_cpu: true\nmax_length: {SEQ}\ngradient_checkpointing_plan: {plan}\n{yaml_body}"
     )
     rows = {"prompt": [_TURNS]}
     dataset = DatasetDict({"train": Dataset.from_dict(rows), "test": Dataset.from_dict(rows)})
@@ -907,9 +1034,8 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
         captured.update(packed_rows=kwargs["packed_rows"], multimodal_rows=kwargs["multimodal_rows"])
         raise _Stop
 
-    no_op = {
-        name: mock.DEFAULT
-        for name in (
+    no_op = dict.fromkeys(
+        (
             "reject_multi_document_rows",
             "reject_unsupported_vlm_sft_options",
             "install_resolved_tokenizer",
@@ -917,9 +1043,14 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
             "apply_vision_options",
             "log_model_info",
             "log_script_dataset_examples",
-        )
-    }
-    data = (dataset["train"], dataset["test"], None, mock.Mock())
+            "reject_unsupported_token_source_options",
+            "verify_token_sources_fit_model",
+            "_flat_text_collator",
+        ),
+        mock.DEFAULT,
+    )
+    train = dataset["train"] if train_rows is None else Dataset.from_dict(train_rows)
+    data = (train, dataset["test"], None, mock.Mock())
     with (
         mock.patch.multiple(module, **no_op),
         mock.patch.object(module, "probe_checkpoint", return_value=(Qwen3Config(), vlm)),
@@ -929,6 +1060,7 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
             module, "load_script_datasets", return_value=((dataset, preprocessed_packed is not None), False)
         ),
         mock.patch.object(module, "resolve_vlm_run", return_value=vlm),
+        mock.patch.object(module, "load_token_sources", return_value=(mock.Mock(), None)),
         mock.patch.object(
             module, "load_preprocessed_metadata", return_value=SimpleNamespace(packed=preprocessed_packed, is_vlm=vlm)
         ),
@@ -963,6 +1095,35 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
 def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, preprocessed_packed, vlm, packed_rows):
     captured = _sft_main_rows(tmp_path, yaml_body, preprocessed_packed=preprocessed_packed, vlm=vlm)
     assert captured == {"packed_rows": packed_rows, "multimodal_rows": vlm}
+
+
+def test_when_plannable_plans_no_packs_since_they_fill_unevenly(tmp_path):
+    captured = _sft_main_rows(tmp_path, "packing: true\ngradient_checkpointing: true\n", plan="when_plannable")
+    assert captured == {"packed_rows": False, "multimodal_rows": False}
+
+
+@pytest.mark.parametrize("plan", ["auto", "when_plannable"])
+def test_sft_plans_token_windows_which_all_hold_max_length_tokens(tmp_path, plan):
+    yaml_body = "packing: true\ngradient_checkpointing: true\n"
+    captured = _sft_main_rows(tmp_path, yaml_body, plan=plan, token_run=True)
+    assert captured == {"packed_rows": True, "multimodal_rows": False}
+
+
+@pytest.mark.parametrize(
+    ("yaml_body", "lengths", "packed_rows"),
+    [
+        ("gradient_checkpointing: true\n", (SEQ, SEQ, SEQ), True),
+        ("gradient_checkpointing: true\n", (SEQ, SEQ - 1, SEQ), False),
+        ("gradient_checkpointing: false\n", (SEQ, SEQ, SEQ), False),
+    ],
+    ids=["full_rows", "a_short_row", "checkpointing_off"],
+)
+@pytest.mark.parametrize("plan", ["auto", "when_plannable"])
+def test_sft_plans_rows_that_all_hold_max_length_tokens(tmp_path, yaml_body, lengths, packed_rows, plan):
+    """Rows cut to one length make every micro-batch the same size, as packing does: the default plans them too."""
+    train_rows = {"input_ids": [[1] * length for length in lengths]}
+    captured = _sft_main_rows(tmp_path, yaml_body, train_rows=train_rows, plan=plan)
+    assert captured == {"packed_rows": packed_rows, "multimodal_rows": False}
 
 
 if __name__ == "__main__":

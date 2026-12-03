@@ -32,6 +32,7 @@ from halo.models.gradient_checkpointing_plan import (
     plan_budget_bytes,
     plan_layers,
     recompute_floor_index,
+    refusal_reasons,
     reject_unplannable_run,
     resolve_policy,
 )
@@ -235,7 +236,8 @@ def build_plan_context(
     packed_rows: bool,
     multimodal_rows: bool,
 ) -> PlanContext:
-    """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them."""
+    """The refusal facts of this run: ``packed_rows`` when every micro-batch carries batch × max_length tokens (packed
+    rows, or rows that all fill max_length), ``multimodal_rows`` when the collator builds image rows."""
     gc_kwargs = training_config.gradient_checkpointing_kwargs or {}
     return PlanContext(
         num_layers=len(plan_layers(model)),
@@ -284,7 +286,8 @@ def build_plan_fingerprint(
 class GradientCheckpointingPlanCallback(TrainerCallback):
     """Measure this process's step :data:`MEASURE_STEP` fully checkpointed and checkpoint only what the budget needs
     from the next step on, never below ``floor_index``. The record is written unfinished and train end marks it
-    finished, so the next run knows whether this one survived its plan."""
+    finished, so the next run knows whether this one survived its plan. Not ``required`` (``when_plannable``), a
+    measured step in which no layer recomputed keeps full checkpointing on every rank instead of raising."""
 
     def __init__(
         self,
@@ -293,8 +296,10 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         total_device_bytes: int,
         floor_index: int = 0,
         reader: MemoryReader = CUDA_MEMORY,
+        required: bool = True,
     ):
         self.context = context
+        self.required = required
         self.total_device_bytes = total_device_bytes
         self.floor_index = floor_index
         self.reader = reader
@@ -315,6 +320,13 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         if self._probe is None:
             return
         reading, self._probe = self._probe.close(), None
+        if not self.required and rank_max([int(reading is None)])[0]:
+            if is_global_main_process():
+                logger.info(
+                    "gradient_checkpointing_plan: when_plannable keeps full checkpointing: no checkpointed layer "
+                    "recomputed in the measured step."
+                )
+            return
         # Joined before the reduce: a rank raising alone would strand its peers in it.
         reject_across_ranks(
             None if reading is not None else "no checkpointed layer recomputed in the measured step",
@@ -354,10 +366,15 @@ def build_gradient_checkpointing_plan_callback(
     *,
     packed_rows: bool,
     multimodal_rows: bool,
-) -> GradientCheckpointingPlanCallback:
+    required: bool = True,
+) -> GradientCheckpointingPlanCallback | None:
     """COLLECTIVE: the callback, floored by the record in ``output_dir`` and budgeted on the world's smallest device.
-    Raises ``ValueError`` with every reason the run cannot take a plan, and on every rank when fingerprints differ."""
+    Raises ``ValueError`` with every reason the run cannot take a plan, and on every rank when fingerprints differ.
+    Not ``required`` (``when_plannable``), a run something refuses gets ``None`` instead, on every rank alike since the
+    refusal facts are rank-uniform, and the reasons at INFO."""
     if not torch.cuda.is_available():
+        if not required:
+            return None
         raise ValueError("gradient_checkpointing_plan: auto measures CUDA allocator readings and needs a GPU.")
     context = build_plan_context(
         training_config,
@@ -367,6 +384,18 @@ def build_gradient_checkpointing_plan_callback(
         packed_rows=packed_rows,
         multimodal_rows=multimodal_rows,
     )
+    # EP routing moves the hot rank's receive count between steps, and no measured run covers a CP or TP plan:
+    # only auto plans them.
+    layout = parallelism_config.has_ep_group or parallelism_config.is_cp_mode or parallelism_config.is_tp_mode
+    unplanned_layout = ["expert, context or tensor parallelism plans only under an explicit auto"] if layout else []
+    if not required and (reasons := refusal_reasons(context) + unplanned_layout):
+        # A run with checkpointing off (every non-SFT default) has nothing to plan, so nothing to report.
+        if is_global_main_process() and context.gradient_checkpointing:
+            logger.info(
+                "gradient_checkpointing_plan: when_plannable keeps the configured checkpointing: %s.",
+                "; ".join(reasons),
+            )
+        return None
     reject_unplannable_run(context)
     # The world MIN: one GPU model can report different totals (ECC mode, driver reservations).
     total_device_bytes = rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
@@ -378,10 +407,14 @@ def build_gradient_checkpointing_plan_callback(
         total_device_bytes=total_device_bytes,
     )
     context = replace(context, fingerprint=fingerprint)
+    # shortcut: a world of mixed GPU models raises here under when_plannable too; decline instead when such
+    # clusters run the default.
     reject_divergent_settings(
         fingerprint,
         "The gradient-checkpointing plan's inputs",
         "gradient_checkpointing_plan: auto plans one policy for every rank; set it to off on a mixed cluster.",
     )
     floor_index = restore_recompute_floor(training_config.output_dir, fingerprint, context.num_layers)
-    return GradientCheckpointingPlanCallback(context, total_device_bytes=total_device_bytes, floor_index=floor_index)
+    return GradientCheckpointingPlanCallback(
+        context, total_device_bytes=total_device_bytes, floor_index=floor_index, required=required
+    )

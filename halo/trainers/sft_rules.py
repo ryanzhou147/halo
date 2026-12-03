@@ -94,8 +94,8 @@ def reject_unsupported_mtp_options(args, sft_config, model_config, dist_args, ch
             "gradient_checkpointing off (the frozen trunk runs with no graph, so only replay caches would be added)": (
                 not sft_config.gradient_checkpointing
             ),
-            "gradient_checkpointing_plan: off (it measures a trunk that holds no graph)": (
-                args.gradient_checkpointing_plan == "off"
+            "gradient_checkpointing_plan not auto (it measures a trunk that holds no graph)": (
+                args.gradient_checkpointing_plan != "auto"
             ),
             "freeze_layers_patterns and unfreeze_layers_patterns unset (the scope decides what trains)": (
                 args.freeze_layers_patterns is None and args.unfreeze_layers_patterns is None
