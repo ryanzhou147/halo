@@ -78,7 +78,11 @@ def test_the_addmm_forward_matches_upstream_with_dropout_live(patched, monkeypat
     monkeypatch.setenv(KNOB, "0")
     out_up, dx_up, grads_up = _step(model)
     monkeypatch.setenv(KNOB, "1")
+    served = []
+    real = lora_linear._addmm_forward
+    monkeypatch.setattr(lora_linear, "_addmm_forward", lambda *a, **k: served.append(1) or real(*a, **k))
     out, dx, grads = _step(model)
+    assert len(served) == 2  # both adapters took the addmm with dropout live
     torch.testing.assert_close(out, out_up, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(dx, dx_up, rtol=1e-5, atol=1e-6)
     assert grads.keys() == grads_up.keys() and any("lora_A" in n for n in grads)
@@ -128,6 +132,19 @@ def test_calls_the_addmm_does_not_serve_run_upstream(patched, monkeypatch, case)
         model.eval()(x, adapter_names=["default", "default"])
     else:
         model(x)
+
+
+def test_an_unexpected_fallback_says_why_once_and_an_expected_one_stays_quiet(patched, monkeypatch, caplog):
+    monkeypatch.setattr(lora_linear, "_warned_fallbacks", set())
+    model = _model(lora_bias=True)
+    with caplog.at_level("WARNING", logger=lora_linear.__name__):
+        for _ in range(2):
+            model(torch.randn(2, 5, 32))
+        with model.disable_adapter():
+            model(torch.randn(2, 5, 32))
+    messages = [record.getMessage() for record in caplog.records if record.name == lora_linear.__name__]
+    # Once per reason, for both adapted layers and both steps; the disabled call is upstream's own branch.
+    assert messages == ["HALO_LORA_ADDMM: a LoRA bias runs PEFT's LoRA forward."]
 
 
 def test_the_patch_is_idempotent_and_keeps_upstream_reachable(patched):

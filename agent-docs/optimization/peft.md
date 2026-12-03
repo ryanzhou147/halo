@@ -320,7 +320,7 @@ writes the adapter's output plane, a `mul` scales it and an `add` adds it, each 
 tokens × out-features tensor, in the forward, the checkpoint recompute and the scale's backward.
 `halo/models/lora_linear.py` routes PEFT's `Linear.forward` through one `addmm(result, h, Bᵀ, alpha=scaling)`
 where it can (`HALO_LORA_ADDMM`): vanilla adapters whose B projection is a plain `Linear` (FSDP v1 wraps it), no LoRA bias, weights in the base layer's dtype, adapters
-neither merged nor disabled, no `adapter_names`. Every other call runs PEFT's forward. The base layer and each
+neither merged nor disabled, no `adapter_names`. Every other call runs PEFT's forward, and a reason outside PEFT's own branches (a variant, a LoRA bias, a wrapped B projection, adapters in another dtype) is logged once on rank 0. The base layer and each
 adapter's dropout run in PEFT's order, so a seed draws the same masks; the sum rounds once instead of three times,
 so a run is not bitwise PEFT's.
 

@@ -4,35 +4,45 @@
 from __future__ import annotations
 
 import functools
+import logging
 
 import torch
 from peft.tuners.lora.layer import VARIANT_KWARG_KEYS
 from peft.tuners.lora.layer import Linear as LoraLinear
 
 from halo.env import env_flag
+from halo.log import warn_once
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
+
+# Disabled or merged adapters and mixed adapter batches: upstream's own branches, nothing to report.
+_EXPECTED_FALLBACK = "expected"
+_warned_fallbacks: set[str] = set()
 
 
-def _serves(layer: LoraLinear, kwargs: dict) -> bool:
-    """Vanilla adapters in the base layer's dtype, with nothing upstream's other branches handle. Inside a forward
-    FSDP2 unshards the weights, TP refuses LoRA, and an FSDP v1 unit around the B projection is left to upstream."""
+def _fallback_reason(layer: LoraLinear, kwargs: dict) -> str | None:
+    """None where the addmm serves the call: vanilla adapters in the base layer's dtype, with nothing upstream's other
+    branches handle. Inside a forward FSDP2 unshards the weights, TP refuses LoRA, and an FSDP v1 unit around the B
+    projection is left to upstream."""
     if layer.disable_adapters or layer.merged or kwargs.get("adapter_names") is not None:
-        return False
-    if any(kwargs.get(key) is not None for key in VARIANT_KWARG_KEYS):
-        return False
+        return _EXPECTED_FALLBACK
     base_dtype = layer.get_base_layer().weight.dtype
     for adapter in layer.active_adapters:
         if adapter not in layer.lora_A:
             continue
+        if adapter in layer.lora_variant:
+            return f"a {type(layer.lora_variant[adapter]).__name__} adapter"
         if type(layer.lora_B[adapter]) is not torch.nn.Linear:  # FSDP v1 wraps it as a unit holding its weight in-call
-            return False
+            return f"a B projection wrapped as {type(layer.lora_B[adapter]).__name__}"
+        if layer.lora_B[adapter].bias is not None:
+            return "a LoRA bias"
         a, b = layer.lora_A[adapter].weight, layer.lora_B[adapter].weight
-        if adapter in layer.lora_variant or layer.lora_B[adapter].bias is not None:
-            return False
         if not a.dtype == b.dtype == base_dtype:
-            return False
-    return True
+            return f"{a.dtype} adapters on a {base_dtype} base"
+    return None
 
 
 def _addmm_forward(layer: LoraLinear, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
@@ -68,8 +78,12 @@ def patch_peft_lora_linear_forward() -> None:
     @functools.wraps(upstream)
     def forward(self, x, *args, **kwargs):
         # A served call has no adapter_names, the one thing upstream's argument check reads.
-        if env_flag("HALO_LORA_ADDMM", True) and _serves(self, kwargs):
-            return _addmm_forward(self, x, *args, **kwargs)
+        if env_flag("HALO_LORA_ADDMM", True):
+            reason = _fallback_reason(self, kwargs)
+            if reason is None:
+                return _addmm_forward(self, x, *args, **kwargs)
+            if reason != _EXPECTED_FALLBACK and is_global_main_process():
+                warn_once(logger, _warned_fallbacks, reason, "HALO_LORA_ADDMM: %s runs PEFT's LoRA forward.", reason)
         return upstream(self, x, *args, **kwargs)
 
     forward.halo_lora_addmm = True
