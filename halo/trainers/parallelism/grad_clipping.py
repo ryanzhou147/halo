@@ -1,19 +1,26 @@
 """Gradient clipping: the ``clip_grad_norm_`` each parallel mode installs, the true global L2 norm they reduce across
-EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
+EP/TP/FSDP/PP shards, the primitives every clip path shares, and the clip and ``zero_grad`` over the stepped
+parameters alone."""
 
 from __future__ import annotations
 
+import logging
 import math
+import weakref
 from collections.abc import Callable
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from accelerate.utils import DistributedType
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
+
+logger = logging.getLogger(__name__)
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -83,6 +90,59 @@ def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
 
 
 class GradientClippingMixin:
+    def _clip_grad_norm(self, model):
+        """HF's clip over the stepped parameters, where HF walks the whole module tree every step: a frozen trunk's
+        parameters hold no gradient, so the norm and the clip are HF's own."""
+        stepped = self._stepped_parameters(model)
+        if stepped is None:
+            return super()._clip_grad_norm(model)
+        return self.accelerator.clip_grad_norm_(stepped, self.args.max_grad_norm)
+
+    def _install_stepped_zero_grad(self, model) -> None:
+        """Once per trainer: ``model.zero_grad()``, which HF calls after every step, clears the stepped parameters'
+        gradients, the only ones a step can leave, instead of walking every parameter. Off that list, the module's own
+        runs."""
+        if not isinstance(model, nn.Module) or getattr(model, "_halo_stepped_zero_grad", lambda: None)() is self:
+            return
+        # Weak: a model that outlives its trainer clears through the module's own zero_grad and keeps no optimizer.
+        trainer_ref = weakref.ref(self)
+
+        def zero_grad(set_to_none: bool = True) -> None:
+            trainer = trainer_ref()
+            stepped = None if trainer is None else trainer._stepped_parameters(model)
+            if stepped is None or not set_to_none:
+                type(model).zero_grad(model) if set_to_none else type(model).zero_grad(model, set_to_none)
+                return
+            for parameter in stepped:
+                parameter.grad = None
+
+        model.zero_grad = zero_grad
+        model._halo_stepped_zero_grad = trainer_ref
+
+    def _stepped_parameters(self, model) -> list[nn.Parameter] | None:
+        """The optimizer's parameters, cached per optimizer, where they are exactly ``model``'s trainable ones; None
+        otherwise, and under accelerate's FSDP or DeepSpeed, whose clips need the wrapped model's own parameters."""
+        optimizer = getattr(self, "optimizer", None)
+        cached = getattr(self, "_stepped_cache", None)
+        if cached is not None and cached[0] is optimizer:
+            return cached[1]
+        stepped = None
+        if optimizer is not None and self.accelerator.distributed_type not in (
+            DistributedType.FSDP,
+            DistributedType.DEEPSPEED,
+        ):
+            params = [parameter for group in optimizer.param_groups for parameter in group["params"]]
+            trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
+            if len(params) == len(trainable) and {id(p) for p in params} == {id(p) for p in trainable}:
+                stepped = trainable  # the model's order, which HF's clip sums in
+            elif is_global_main_process():
+                logger.info(
+                    f"Gradient clipping and zero_grad walk every parameter: the optimizer holds {len(params)} "
+                    f"parameters, the model {len(trainable)} trainable ones."
+                )
+        self._stepped_cache = (optimizer, stepped)
+        return stepped
+
     def _install_ep_clip(self) -> None:
         """A model without EP layers here skipped EP patching and its experts would drift apart silently, so it raises
         at install, as does a missing EP config."""
