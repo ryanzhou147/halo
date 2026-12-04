@@ -327,6 +327,8 @@ Measured on H200 (cuDNN 9.19), a 100-step run: ZAYA1-8B teacher distillation at 
 
 ## Blackwell notes
 
+FA4's forward kernel call is no dispatcher op: CuTe DSL launches it from Python. When the checkpointing plan meters a run for selective recompute (its step 3), Halo routes FA4's training forward, the call `FlashAttnFunc` and `FlashAttnVarlenFunc` make with an input that requires grad, through the dispatcher op `halo::flash_attn_cute_fwd` (`patch_fa4_forward_op`, `halo/models/attention/fa4_forward_op.py`), as FA3's registered forward already is. The kernel, its arguments and its outputs stay FA4's, so numerics do not move, and a compiled call runs FA4's own forward. A dispatch mode then sees the call: [selective recompute](../training-methods/callbacks.md#gradientcheckpointingplancallback) prices its output and log-sum-exp and keeps them in checkpointed layers. A call with a score or mask mod, block sparsity, paged or gathered keys, MLA's `qv`, a preallocated output or tuned tiles runs FA4's forward directly.
+
 vLLM on B200: set `VLLM_ATTENTION_BACKEND=FLASH_ATTN` where FlashInfer JIT-fails on compute capability 10.0. See [Online GRPO](../training-methods/grpo/online.md#vllm-on-blackwell-b200).
 
 ## Masked matmul attention

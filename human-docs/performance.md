@@ -67,7 +67,7 @@ Set these per run:
   that all hold `max_length` tokens keep it on: the default
   `gradient_checkpointing_plan: when_plannable` measures step 2 and checkpoints
   only the layers the memory needs, then lets the checkpointed layers keep the
-  matmul outputs that cost the most to recompute in the memory left (packs and
+  matmul and attention outputs that cost the most to recompute in the memory left (packs and
   EP, CP or TP plan with `gradient_checkpointing_plan: auto`)
   ([Callbacks](../agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback) ↗).
 - **`packing: true`** on a corpus of short rows; `padding_free: true` gains

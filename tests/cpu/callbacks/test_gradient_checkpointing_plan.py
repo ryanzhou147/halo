@@ -63,7 +63,7 @@ from halo.models.gradient_checkpointing_plan import (
     resolve_selective_recompute,
 )
 from halo.models.moe.router_aux_gradient import install_router_aux_gradient
-from halo.models.selective_recompute import MatmulCost, MatmulMeter, RecomputeMeter
+from halo.models.selective_recompute import ATTENTION_INNER, MatmulCost, MatmulMeter, RecomputeMeter, op_key
 from tests.common.gloo import run_gloo_ranks
 from tests.common.repo import load_script_module
 from tests.common.tiny_models import (
@@ -102,6 +102,9 @@ MODEL_LEVEL_CHECKPOINTING = {"moe/bailing_moe", "moe/bailing_ring", "moe/bailing
 # The tiny dense layer's matmul classes, (inner, output) widths, and the calls of each: q/o, k/v, gate/up, down.
 DENSE_MATMUL_CALLS = {(128, 128): 2, (128, 64): 2, (128, 256): 2, (256, 128): 1}
 DENSE_DOWN = (256, 128)
+# The SDPA kernel's class and the bytes one call holds: the fp32 output (4 heads of 32) and its log-sum-exp per token.
+DENSE_ATTENTION = (ATTENTION_INNER, 32)
+DENSE_ATTENTION_BYTES = SEQ * (4 * 32 + 4) * 4
 
 
 class _LiveBytes(TorchDispatchMode):
@@ -350,11 +353,22 @@ def _metered(model, accumulation: int = 1, early_stop: bool = True) -> tuple[Mat
 def test_the_meter_prices_what_a_recompute_runs_and_what_a_forward_holds(accumulation):
     costs = {cost.key: cost for cost in _metered(_enabled("dense"), accumulation)}
     assert {key: cost.nbytes for key, cost in costs.items()} == {
-        key: calls * SEQ * key[1] * 4 for key, calls in DENSE_MATMUL_CALLS.items()
+        **{key: calls * SEQ * key[1] * 4 for key, calls in DENSE_MATMUL_CALLS.items()},
+        DENSE_ATTENTION: DENSE_ATTENTION_BYTES,
     }
     # down_proj's matmul follows the layer's last saved tensor, its own input, so no early-stopped recompute runs it.
-    assert {key for key, cost in costs.items() if cost.seconds > 0} == set(DENSE_MATMUL_CALLS) - {DENSE_DOWN}
+    assert {key for key, cost in costs.items() if cost.seconds > 0} == set(DENSE_MATMUL_CALLS) - {DENSE_DOWN} | {
+        DENSE_ATTENTION
+    }
     assert all(cost.seconds > 0 for cost in _metered(_enabled("dense"), accumulation, early_stop=False))
+
+
+def test_an_attention_call_that_draws_dropout_is_never_priced():
+    """Kept, its recompute would skip the draw and shift every later dropout's random numbers."""
+    q, k, v = (torch.randn(1, 4, SEQ, 32) for _ in range(3))
+    op = torch.ops.aten._scaled_dot_product_flash_attention_for_cpu.default
+    assert op_key(op, (q, k, v), {}) == op_key(op, (q, k, v, 0.0), {}) == DENSE_ATTENTION
+    assert op_key(op, (q, k, v, 0.1), {}) is None and op_key(op, (q, k, v), {"dropout_p": 0.1}) is None
 
 
 def test_resolve_selective_recompute_keeps_the_most_recompute_time_the_spare_bytes_hold():
@@ -606,6 +620,8 @@ def test_a_relaxed_plan_keeps_outputs_in_its_checkpointed_layers_within_the_budg
 
     monkeypatch.setattr(plan_callback, "resolve_selective_recompute", resolve)
     monkeypatch.setattr(plan_callback, "apply_selective_recompute", apply)
+    routed = []  # FA4's forward joins the meter's classes from the step the meter is built, only on a run that meters.
+    monkeypatch.setattr(plan_callback, "patch_fa4_forward_op", lambda: routed.append(True))
     runs = {}
     for name, context in (("kept", dataclasses.replace(_CLEAN, selective_recompute=True)), ("off", _CLEAN)):
         tracker = _LiveBytes()
@@ -618,6 +634,7 @@ def test_a_relaxed_plan_keeps_outputs_in_its_checkpointed_layers_within_the_budg
     # Every 2nd of 8 layers is checkpointed, and the last of those keep outputs, in what the every-2 prediction leaves.
     checkpointed = list(range(0, LAYERS, 2))
     assert plan.every_n_layers == 2 and seen["checkpointed"] == len(checkpointed) and plan.selective_layers > 0
+    assert routed == [True]
     assert seen["kept_in"] == checkpointed[-plan.selective_layers :]
     assert runs["off"][0].every_n_layers == 2 and runs["off"][1][3] < peaks[3] == peaks[4] <= budget
 
@@ -640,7 +657,7 @@ def test_step_3_names_why_it_meters_nothing(caplog, every_n_layers, spare_bytes,
     callback._spare_bytes = spare_bytes
     with caplog.at_level(logging.INFO, logger=plan_callback.logger.name):
         assert callback._matmul_meter(SimpleNamespace(gradient_checkpointing_kwargs=gc_kwargs), model) is None
-    assert f"HALO_SELECTIVE_RECOMPUTE keeps no matmul outputs: {reason}" in caplog.text
+    assert f"HALO_SELECTIVE_RECOMPUTE keeps no outputs: {reason}" in caplog.text
 
 
 def test_a_plan_with_no_memory_left_meters_nothing(tmp_path, monkeypatch):
