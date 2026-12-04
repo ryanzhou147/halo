@@ -1,6 +1,6 @@
 """``gradient_checkpointing_plan: auto``: measure one fully checkpointed step, agree a lighter policy across the world
-(fewer checkpointed layers, then matmul outputs the rest keep), apply it from the next step, and record it in
-``output_dir``, whose unfinished plan floors the next run's."""
+(fewer checkpointed layers, then matmul and attention outputs the rest keep), apply it from the next step, and record
+it in ``output_dir``, whose unfinished plan floors the next run's."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag
 from halo.hardware import detect_gpu_model
+from halo.models.attention.fa4_forward_op import patch_fa4_forward_op
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
     PLAN_OFF_REMEDY,
@@ -235,7 +236,7 @@ def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int)
             logger.warning(
                 f"A run that left {path} ended before it finished training on its checkpointing plan (an OOM, a "
                 f"crash or a preemption), so this run checkpoints at least one step more and keeps no matmul "
-                f"outputs: every_n_layers="
+                f"or attention outputs: every_n_layers="
                 f"{candidate_policies(num_layers)[world_floor]} or tighter (0 = off, 1 = every layer). Delete the "
                 f"file on every node to plan without that floor."
             )
@@ -387,8 +388,8 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             save_gradient_checkpointing_plan(args.output_dir, replace(self.plan, finished=True))
 
     def _matmul_meter(self, args, model) -> RecomputeMeter | None:
-        """Step 3's meter of the checkpointed layers' matmuls, or None with the reason at INFO on rank 0. Every input
-        is the same on every rank, so every rank meters or none does."""
+        """Step 3's meter of the checkpointed layers' matmul and attention ops, or None with the reason at INFO on rank
+        0. Every input is the same on every rank, so every rank meters or none does."""
         checkpointed = [layer for layer in plan_layers(model) if layer.gradient_checkpointing]
         # Selective contexts need a non-reentrant checkpoint, which the trainer replaces with a reentrant one under EP,
         # CP and routed experts after this callback is built, so the kwargs it enabled checkpointing with decide; with
@@ -404,10 +405,12 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 "selective context"
             )
         else:
-            # Early stop is back on, so the meter prices only the matmuls a recompute runs.
+            # Else FA4's forward is no dispatcher op, and the meter could neither price nor keep its outputs.
+            patch_fa4_forward_op()
+            # Early stop is back on, so the meter prices only the ops a recompute runs.
             return RecomputeMeter(checkpointed)
         if is_global_main_process():
-            logger.info(f"HALO_SELECTIVE_RECOMPUTE keeps no matmul outputs: {reason}.")
+            logger.info(f"HALO_SELECTIVE_RECOMPUTE keeps no outputs: {reason}.")
         return None
 
     def _keep_matmul_outputs(self, args, state, model) -> None:
@@ -433,11 +436,12 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             logger.info(
                 f"Checkpointing plan at step {state.global_step}: "
                 + (
-                    f"{selective.layers} checkpointed layers keep {len(selective.matmuls)} matmul classes' outputs "
+                    f"{selective.layers} checkpointed layers keep {len(selective.matmuls)} matmul and attention "
+                    "classes' outputs "
                     f"({selective.nbytes / gib:.2f} GiB for {selective.seconds * 1e3:.0f} ms less recompute per "
                     "micro-step)"
                     if selective is not None
-                    else "no matmul outputs kept"
+                    else "no outputs kept"
                 )
                 + f" in the {self._spare_bytes / gib:.2f} GiB the budget leaves"
                 + (
@@ -490,7 +494,7 @@ def build_gradient_checkpointing_plan_callback(
     reject_unplannable_run(context)
     if parallelism_config.is_tp_mode and env_flag("HALO_SELECTIVE_RECOMPUTE", True) and is_global_main_process():
         logger.info(
-            "HALO_SELECTIVE_RECOMPUTE keeps no matmul outputs: under TP a matmul's output is a DTensor the meter "
+            "HALO_SELECTIVE_RECOMPUTE keeps no outputs: under TP a matmul's output is a DTensor the meter "
             "would price at its global size."
         )
     # The world MIN: one GPU model can report different totals (ECC mode, driver reservations).

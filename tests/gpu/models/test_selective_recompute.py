@@ -1,16 +1,20 @@
 #!/usr/bin/env python
-"""Selective recompute on CUDA: the meter prices each matmul class from CUDA events; through LoRA, layers that keep the
-chosen outputs skip those matmuls in the recompute, hold no more than the bytes the plan prices, and give full
-checkpointing's gradients bitwise with LoRA dropout live (single-stream cuBLAS and eager attention repeat bitwise); and
-Liger's RoPE, which writes q and k in place unseen by autograd, keeps their classes out of the kept set."""
+"""Selective recompute on CUDA: the meter prices each matmul class from CUDA events, and the image's flash kernel
+as a class of its own; through LoRA, layers that keep the chosen outputs skip those ops in the recompute, hold no more
+than the bytes the plan prices, and give full checkpointing's gradients bitwise with LoRA dropout live (single-stream
+cuBLAS, eager attention and the deterministic flash backward repeat bitwise); and Liger's RoPE, which writes q and k in
+place unseen by autograd, keeps their classes out of the kept set."""
 
 import copy
+import os
 
 import torch
 from liger_kernel.transformers import apply_liger_kernel_to_llama
 from peft import LoraConfig, get_peft_model
 from transformers import LlamaConfig, LlamaForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
+from halo.models.attention.fa4_forward_op import patch_fa4_forward_op
+from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_kernel
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.gradient_checkpointing_plan import (
     SelectiveRecompute,
@@ -19,7 +23,7 @@ from halo.models.gradient_checkpointing_plan import (
     resolve_selective_recompute,
 )
 from halo.models.lora_linear import patch_peft_lora_linear_forward
-from halo.models.selective_recompute import MatmulMeter, RecomputeMeter
+from halo.models.selective_recompute import ATTENTION_INNER, MatmulMeter, RecomputeMeter
 from tests.common.harness import gpu_test_main, record_check
 
 LAYERS = 6
@@ -27,23 +31,25 @@ SEQ = 2048
 VOCAB = 1024
 HIDDEN = 512
 LORA_RANK = 16
+HEAD_DIM = 64
+HEADS = 8
 # Slack on the peak bound: allocator rounding of the kept outputs.
 PEAK_SLACK_BYTES = 2**20
 
 
-def _model():
+def _model(attn_implementation: str = "eager"):
     torch.manual_seed(0)
     config = Qwen3Config(
         vocab_size=VOCAB,
         hidden_size=HIDDEN,
         intermediate_size=1536,
         num_hidden_layers=LAYERS,
-        num_attention_heads=8,
+        num_attention_heads=HEADS,
         num_key_value_heads=2,
-        head_dim=64,
+        head_dim=HEAD_DIM,
         max_position_embeddings=SEQ,
         tie_word_embeddings=False,
-        attn_implementation="eager",
+        attn_implementation=attn_implementation,
     )
     base = Qwen3ForCausalLM(config).to(device="cuda", dtype=torch.bfloat16)
     enable_scoped_gradient_checkpointing(base, gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -103,8 +109,8 @@ def test_the_meter_prices_every_matmul_class_from_cuda_events(costs):
     assert all(by_key[key].seconds > 0 for key in ((HIDDEN, HIDDEN), (HIDDEN, LORA_RANK))), costs
 
 
-def test_kept_outputs_skip_their_recompute_hold_their_bytes_and_keep_the_gradients(costs):
-    model = _model()
+def test_kept_outputs_skip_their_recompute_hold_their_bytes_and_keep_the_gradients(costs, attn="eager"):
+    model = _model(attn)
     full_meter = MatmulMeter()
     full_grads, full_peak = _step(model, seed=4, meter=full_meter)
     selective = resolve_selective_recompute(costs, LAYERS, 10**12)
@@ -123,6 +129,26 @@ def test_kept_outputs_skip_their_recompute_hold_their_bytes_and_keep_the_gradien
     # The dropout is live: another seed moves the gradients.
     other, _ = _step(model, seed=5)
     assert not all(torch.equal(other[n], full_grads[n]) for n in full_grads)
+
+
+def _flash_attention() -> str:
+    """The image's flash kernel: FA4 on Blackwell, FA3 on Hopper."""
+    return "flash_attention_4" if torch.cuda.get_device_capability()[0] >= 10 else "flash_attention_3"
+
+
+def test_the_flash_kernel_is_a_class_kept_bitwise():
+    """The kernel's output and log-sum-exp are one class keyed (0, head width): priced from its recompute, kept, the
+    recompute skips it and the gradients hold bitwise under the flash kernels' deterministic backward."""
+    attn = _flash_attention()
+    os.environ[FLASH_ATTENTION_DETERMINISTIC_ENV] = "1"
+    try:
+        costs = _measured_costs(_model(attn))
+        attention = [cost for cost in costs if cost.key == (ATTENTION_INNER, HEAD_DIM)]
+        assert len(attention) == 1 and attention[0].seconds > 0, (attn, costs)
+        assert attention[0].nbytes >= SEQ * HEADS * HEAD_DIM * 2, attention
+        test_kept_outputs_skip_their_recompute_hold_their_bytes_and_keep_the_gradients(costs, attn)
+    finally:
+        os.environ.pop(FLASH_ATTENTION_DETERMINISTIC_ENV)
 
 
 def test_liger_rope_writes_q_and_k_unseen_so_neither_class_is_kept():
@@ -165,6 +191,8 @@ def test_liger_rope_writes_q_and_k_unseen_so_neither_class_is_kept():
 @gpu_test_main(exact_world_size=1, prefix="selective_recompute", partial_state=False)
 def run(ctx) -> dict:
     patch_peft_lora_linear_forward()
+    flash_kernel(_flash_attention())  # imported at load in a run, before the meter routes FA4's forward
+    patch_fa4_forward_op()
     checks: dict[str, bool] = {}
     costs = _measured_costs(_model())
     record_check(
@@ -175,6 +203,7 @@ def run(ctx) -> dict:
         "kept_outputs",
         lambda: test_kept_outputs_skip_their_recompute_hold_their_bytes_and_keep_the_gradients(costs),
     )
+    record_check(checks, "flash_attention_kept", test_the_flash_kernel_is_a_class_kept_bitwise)
     record_check(checks, "liger_rope_unseen_write", test_liger_rope_writes_q_and_k_unseen_so_neither_class_is_kept)
     return {"checks": checks}
 
