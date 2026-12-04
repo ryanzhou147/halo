@@ -624,6 +624,7 @@ class DistributedTrainerMixin(
             free_retired_ep_buffers()
             return loss
         self._warn_once_on_thin_memory_margin()
+        self._install_stepped_zero_grad(model)
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
