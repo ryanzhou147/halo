@@ -218,7 +218,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: ["competition/results/muse-glimmer-30b-sft-lora-1gpu-result.json", "competition/results/muse-glimmer-30b-sft-lora-1gpu-report.txt"]       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "Claude Code subagents", model: "claude-haiku-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
+notes: "The measured code is commit 06e1b94b; later commits change only competition/. result.json reports head.modified true because the copy of the checkout in the Modal container drops symlinks: the measured tree lacks the two agent-skill links .claude/skills and .agents/skills. Its changes_sha256 (624875df) equals the sha256 of git diff HEAD --binary for exactly that deletion, which no training code reads."           # free form: anything else the judges should know
 limitations: "Kept outputs fill only the memory the plan's layer choice leaves; a joint choice could do better. One cost per class across layers (attention windows priced apart). The default plans only rows that all hold max_length tokens on one GPU or data parallel; EP, CP and TP keep their configured checkpointing. Measured on B200 and H200 only."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
