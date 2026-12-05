@@ -50,7 +50,8 @@ One B200, about 5 minutes from an empty scratch root and HF cache.
 - Halo's gradient_checkpointing_plan (whitecircle/halo PR #131): the memory plan our default and second stage extend: https://github.com/whitecircle/halo/pull/131
 - PyTorch selective activation checkpointing (torch.utils.checkpoint.create_selective_checkpoint_contexts): https://pytorch.org/docs/stable/checkpoint.html
 - unsloth-zoo's LoRA forward as one addmm (unslothai/unsloth-zoo, 2024-12-26): https://github.com/unslothai/unsloth-zoo
-- Prior art for ranking recompute by measured time per byte: Capuchin (ASPLOS 2020), xFormers get_optimal_checkpoint_policy (2023), PyTorch SACEstimator (2024), TapeSAC (arXiv 2611.04897): https://doi.org/10.1145/3373376.3378505, https://github.com/facebookresearch/xformers/blob/main/xformers/checkpoint.py, https://github.com/pytorch/pytorch/blob/main/torch/distributed/_tools/sac_estimator.py, https://arxiv.org/abs/2611.04897
+- Prior art for ranking recompute by measured time per byte: Capuchin (ASPLOS 2020), xFormers get_optimal_checkpoint_policy (2023), PyTorch SACEstimator (2024), torch.compile's activation memory budget (2025), TapeSAC (arXiv 2611.04897): https://doi.org/10.1145/3373376.3378505, https://github.com/facebookresearch/xformers/blob/main/xformers/checkpoint.py, https://github.com/pytorch/pytorch/blob/main/torch/distributed/_tools/sac_estimator.py, https://pytorch.org/blog/activation-checkpointing-techniques/, https://arxiv.org/abs/2611.04897
+- Saving attention outputs under op-level selective activation checkpointing (torchtitan): https://github.com/pytorch/torchtitan
 
 ## Limits
 
