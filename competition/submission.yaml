@@ -28,13 +28,13 @@ track: "opt-hf"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: [modal]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
 title: "Measured selective recompute in the memory Halo's checkpointing plan leaves, attention included"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Halo's gradient checkpointing plan, opt-in until now, measures one fully checkpointed step and checkpoints only the layers the memory needs. We make it the default where the measured step represents the run (rows that all hold max_length tokens, one GPU or data parallel). Then we spend the memory it leaves: at step 3 a dispatch mode prices each matmul and attention class of the checkpointed layers by the seconds its real recompute takes per byte it holds, and the best classes keep their forward outputs through PyTorch's selective checkpoint contexts, so the recompute skips them and the gradients stay bitwise equal to those of full recompute. An exact checksum refuses any class that a write unseen by autograd changes. On H200 attention runs on FlashAttention-3, whose forward is already a registered op, so it is priced and kept like a matmul. The trainer clips and clears gradients over the optimizer's parameters instead of walking the whole module tree each step, and the LoRA residual add runs as one addmm. The FlashAttention-4 op and the Muse Glimmer kernels on this branch serve the opt-meta row and do not run here. Files: halo/models/selective_recompute.py, halo/models/gradient_checkpointing_plan.py, halo/callbacks/gradient_checkpointing_plan.py, halo/models/attention/fa4_forward_op.py, halo/models/lora_linear.py, halo/trainers/parallelism/grad_clipping.py, halo/trainers/distributed_trainer.py, halo/trainers/sft_rules.py, halo/model_loading/model_preparation.py, halo/models/families/muse_glimmer.py, halo/configs/script_arguments.py, halo/entrypoints/script.py, scripts/training/sft.py."
+description: "Halo's gradient checkpointing plan, opt-in until now, measures one fully checkpointed step and checkpoints only the layers the memory needs. We make it the default where the measured step represents the run (rows that all hold max_length tokens, one GPU or data parallel). Then we spend the memory it leaves: at step 3 a dispatch mode prices each matmul and attention class of the checkpointed layers by the seconds its real recompute takes per byte it holds, and the best classes keep their forward outputs through PyTorch's selective checkpoint contexts, so the recompute skips them and the gradients stay bitwise equal to those of full recompute. An exact checksum refuses any class that a write unseen by autograd changes. On H200 attention runs on FlashAttention-3, whose forward is already a registered op, so it is priced and kept like a matmul. The trainer clips and clears gradients over the optimizer's parameters instead of walking the whole module tree each step, and the LoRA residual add runs as one addmm. The FlashAttention-4 op and the Muse Glimmer kernels on this branch serve the opt-meta row and do not run here. Files: halo/models/selective_recompute.py, halo/models/gradient_checkpointing_plan.py, halo/callbacks/gradient_checkpointing_plan.py, halo/models/attention/fa4_forward_op.py, halo/models/lora_linear.py, halo/trainers/parallelism/grad_clipping.py, halo/trainers/distributed_trainer.py, halo/trainers/sft_rules.py, halo/model_loading/model_preparation.py, halo/models/families/muse_glimmer.py, halo/configs/script_arguments.py, halo/entrypoints/script.py, scripts/training/sft.py. Differences from the base that are not bit-identical: the LoRA addmm rounds the B projection, its scaling and the residual add once where upstream rounds after each (equal to upstream within rtol 1e-5 in its fp32 test; in bf16 the single rounding can differ by about one bf16 step). Kept outputs leave the gradients bitwise equal to full recompute, and the clip computes HF's norm over the same parameters in the same order (both tested). Every loss check of the kit passed on every repeat."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -72,31 +72,31 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 8238.3
-  value: 10734.1
+  baseline: 9578.9
+  value: 12610.1
   conditions: 'reference row qwen3-4b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded warm-up
-    launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.3030 (+30.30%):
+    launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.3165 (+31.65%):
     the geometric mean of the speedups of the 12 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     none. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
-    GiB, base/head: seq 1k, batch 1 9.3/14.7; seq 1k, largest batch that fits (32) 42.1/113.2; seq 2k, batch 1 10.4/21.1;
-    seq 2k, largest batch that fits (32) 75.8/113.8; seq 4k, batch 1 12.5/33.9; seq 4k, largest batch that fits (16) 75.8/113.8;
-    seq 8k, batch 1 16.7/59.5; seq 8k, largest batch that fits (8) 75.8/107.3; seq 16k, batch 1 25.2/110.8; seq 16k, largest
+    GiB, base/head: seq 1k, batch 1 9.3/14.7; seq 1k, largest batch that fits (32) 42.1/110.5; seq 2k, batch 1 10.4/21.1;
+    seq 2k, largest batch that fits (32) 75.8/109.3; seq 4k, batch 1 12.5/33.9; seq 4k, largest batch that fits (16) 75.8/113.8;
+    seq 8k, batch 1 16.7/59.5; seq 8k, largest batch that fits (8) 75.8/113.8; seq 16k, batch 1 25.2/110.8; seq 16k, largest
     batch that fits (4) 75.8/107.3; seq 32k, batch 1 42.1/113.2; seq 32k, largest batch that fits (2) 75.8/107.3. Median seconds
-    from launch to the end of step 1, base/head: seq 1k, batch 1 33.8/33.8; seq 1k, largest batch that fits (32) 35.2/35.5;
-    seq 2k, batch 1 33.3/33.6; seq 2k, largest batch that fits (32) 41.6/40.7; seq 4k, batch 1 34.9/35.3; seq 4k, largest
-    batch that fits (16) 38.2/38.9; seq 8k, batch 1 33.7/33.3; seq 8k, largest batch that fits (8) 39.4/41.1; seq 16k, batch
-    1 39.8/39.1; seq 16k, largest batch that fits (4) 46.4/43.9; seq 32k, batch 1 39.1/42.1; seq 32k, largest batch that fits
-    (2) 46.9/48.4. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 35.4/35.3; seq
-    1k, largest batch that fits (32) 43.6/46.0; seq 2k, batch 1 34.9/35.7; seq 2k, largest batch that fits (32) 59.3/62.1;
-    seq 4k, batch 1 36.8/37.3; seq 4k, largest batch that fits (16) 58.0/61.4; seq 8k, batch 1 36.8/36.5; seq 8k, largest
-    batch that fits (8) 63.2/67.3; seq 16k, batch 1 47.8/46.3; seq 16k, largest batch that fits (4) 78.5/77.4; seq 32k, batch
-    1 63.1/65.5; seq 32k, largest batch that fits (2) 95.3/96.5. Step-1 gradient norm, the base''s median and range and the
-    head''s median, printed and not judged: seq 1k, batch 1 7.7 (7.7 to 7.8)/7.7; seq 1k, largest batch that fits (32) 4.4
+    from launch to the end of step 1, base/head: seq 1k, batch 1 25.5/25.5; seq 1k, largest batch that fits (32) 27.7/28.3;
+    seq 2k, batch 1 27.1/26.3; seq 2k, largest batch that fits (32) 29.9/29.5; seq 4k, batch 1 25.3/25.1; seq 4k, largest
+    batch that fits (16) 29.6/29.6; seq 8k, batch 1 25.9/25.8; seq 8k, largest batch that fits (8) 30.0/30.1; seq 16k, batch
+    1 26.6/26.1; seq 16k, largest batch that fits (4) 30.8/30.5; seq 32k, batch 1 28.5/30.7; seq 32k, largest batch that fits
+    (2) 33.0/33.1. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 27.0/26.7; seq
+    1k, largest batch that fits (32) 35.9/37.6; seq 2k, batch 1 28.6/27.7; seq 2k, largest batch that fits (32) 46.4/49.3;
+    seq 4k, batch 1 26.8/26.5; seq 4k, largest batch that fits (16) 47.3/50.5; seq 8k, batch 1 28.5/28.2; seq 8k, largest
+    batch that fits (8) 49.8/52.9; seq 16k, batch 1 32.8/31.3; seq 16k, largest batch that fits (4) 55.2/57.2; seq 32k, batch
+    1 45.3/47.8; seq 32k, largest batch that fits (2) 66.3/67.9. Step-1 gradient norm, the base''s median and range and the
+    head''s median, printed and not judged: seq 1k, batch 1 7.7 (7.7 to 7.7)/7.7; seq 1k, largest batch that fits (32) 4.4
     (4.4 to 4.4)/4.4; seq 2k, batch 1 6.3 (6.3 to 6.3)/6.3; seq 2k, largest batch that fits (32) 4.2 (4.2 to 4.2)/4.2; seq
     4k, batch 1 4.0 (4.0 to 4.0)/4.0; seq 4k, largest batch that fits (16) 3.8 (3.8 to 3.8)/3.8; seq 8k, batch 1 3.0 (3.0
-    to 3.0)/3.0; seq 8k, largest batch that fits (8) 3.5 (3.5 to 3.5)/3.5; seq 16k, batch 1 3.0 (3.0 to 3.0)/3.0; seq 16k,
-    largest batch that fits (4) 3.7 (3.7 to 3.7)/3.7; seq 32k, batch 1 3.0 (3.0 to 3.0)/3.0; seq 32k, largest batch that fits
-    (2) 3.5 (3.5 to 3.5)/3.5. The update record, printed and not judged: the fewest parameters an optimizer step ran over
+    to 3.0)/3.0; seq 8k, largest batch that fits (8) 3.5 (3.5 to 3.5)/3.5; seq 16k, batch 1 2.9 (2.9 to 2.9)/2.9; seq 16k,
+    largest batch that fits (4) 3.6 (3.6 to 3.6)/3.6; seq 32k, batch 1 3.0 (3.0 to 3.0)/3.0; seq 32k, largest batch that fits
+    (2) 4.8 (4.7 to 4.8)/4.8. The update record, printed and not judged: the fewest parameters an optimizer step ran over
     while they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq
     1k, batch 1 504/504, as the first base repeat; seq 1k, largest batch that fits (32) 504/504, as the first base repeat;
     seq 2k, batch 1 504/504, as the first base repeat; seq 2k, largest batch that fits (32) 504/504, as the first base repeat;
@@ -106,41 +106,41 @@ result:
     seq 32k, batch 1 504/504, as the first base repeat; seq 32k, largest batch that fits (2) 504/504, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 2709.8
-    value: 4256.7
+    baseline: 2700.3
+    value: 4510.6
   - label: seq 1k, largest batch that fits (32)
-    baseline: 15459.6
-    value: 19604.2
+    baseline: 16032.8
+    value: 20417.0
   - label: seq 2k, batch 1
-    baseline: 5353.0
-    value: 8808.7
+    baseline: 5079.5
+    value: 8316.6
   - label: seq 2k, largest batch that fits (32)
-    baseline: 14786.1
-    value: 16461.7
+    baseline: 15856.8
+    value: 17785.1
   - label: seq 4k, batch 1
-    baseline: 10443.4
-    value: 15355.7
+    baseline: 10524.6
+    value: 16938.3
   - label: seq 4k, largest batch that fits (16)
-    baseline: 13196.4
-    value: 15038.0
+    baseline: 14855.5
+    value: 16735.5
   - label: seq 8k, batch 1
-    baseline: 10188.3
-    value: 14185.9
+    baseline: 12136.3
+    value: 17175.0
   - label: seq 8k, largest batch that fits (8)
-    baseline: 10927.7
-    value: 12635.6
+    baseline: 13163.1
+    value: 14984.8
   - label: seq 16k, batch 1
-    baseline: 8075.0
-    value: 10980.2
+    baseline: 10457.2
+    value: 14443.9
   - label: seq 16k, largest batch that fits (4)
-    baseline: 8116.2
-    value: 9609.5
+    baseline: 10739.2
+    value: 12431.8
   - label: seq 32k, batch 1
-    baseline: 5445.7
-    value: 6791.3
+    baseline: 7766.8
+    value: 9739.3
   - label: seq 32k, largest batch that fits (2)
-    baseline: 5382.3
-    value: 6518.9
+    baseline: 7854.8
+    value: 9302.2
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -181,7 +181,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal (H200, about 12 GPU-hours): an earlier full compare.py run of this row, the chunked-loss A/B, the fit checks at batch sizes the row does not list, and the timing of run.command from empty caches. Hugging Face Jobs (H200) ran the attention keep-or-recompute A/B and the final result."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -210,14 +210,14 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: ["Halo's gradient_checkpointing_plan (whitecircle/halo PR #131): the memory plan our default and second stage extend", "PyTorch selective activation checkpointing (torch.utils.checkpoint.create_selective_checkpoint_contexts)", "unsloth-zoo's LoRA forward as one addmm (unslothai/unsloth-zoo, 2024-12-26)", "Prior art for ranking recompute by measured time per byte: Capuchin (ASPLOS 2020), xFormers get_optimal_checkpoint_policy (2023), PyTorch SACEstimator (2024), TapeSAC (arXiv 2611.04897)"]       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["Halo's gradient_checkpointing_plan (whitecircle/halo PR #131): the memory plan our default and second stage extend", "PyTorch selective activation checkpointing (torch.utils.checkpoint.create_selective_checkpoint_contexts)", "unsloth-zoo's LoRA forward as one addmm (unslothai/unsloth-zoo, 2024-12-26)", "Prior art for ranking recompute by measured time per byte: Capuchin (ASPLOS 2020), xFormers get_optimal_checkpoint_policy (2023), PyTorch SACEstimator (2024), torch.compile's activation memory budget (2025), TapeSAC (arXiv 2611.04897)", "Saving attention outputs under op-level selective activation checkpointing (torchtitan)"]       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: ["competition/results/qwen3-4b-sft-lora-1gpu-result.json", "competition/results/qwen3-4b-sft-lora-1gpu-report.txt"]       # paths with logs, traces or profiles
-agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "Claude Code subagents", model: "claude-haiku-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "Claude Code subagents", model: "claude-opus-5-5"}, {name: "Claude Code subagents", model: "claude-haiku-5-5"}, {name: "Claude Code subagents", model: "claude-sonnet-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
 limitations: "Kept outputs fill only the memory the plan's layer choice leaves; a joint choice could do better. One cost per class across layers (attention windows priced apart). The default plans only rows that all hold max_length tokens on one GPU or data parallel; EP, CP and TP keep their configured checkpointing. Measured on B200 and H200 only."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
